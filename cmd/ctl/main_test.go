@@ -260,3 +260,14 @@ func TestLibraryPathsPrintsOnlyPathsOfEveryMatch(t *testing.T) {
 		t.Fatalf("query %q: -paths must ask for every match, not the first 50", q)
 	}
 }
+
+func TestMasterShowsTheRotation(t *testing.T) {
+	_, out, _, _ := ctlRun(t, 200, `{"playlists":["tbbt","movies","anime"],"current":1,"one_off":["horror"]}`, "", "master")
+	if out != "  1. tbbt\n* 2. movies\n  3. anime\nnext, once: horror\n" {
+		t.Fatalf("master = %q", out)
+	}
+	_, out, _, _ = ctlRun(t, 200, `{"playlists":[],"current":0,"one_off":[]}`, "", "master")
+	if !strings.HasPrefix(out, "no rotation yet") {
+		t.Fatalf("empty master = %q", out)
+	}
+}

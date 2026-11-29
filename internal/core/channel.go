@@ -29,8 +29,18 @@ var (
 	ErrStopped      = errors.New("channel stopped")
 )
 
+// Step is the playlist that plays next in a rotation.
+type Step struct {
+	Items        []engine.Item
+	Restrictions voting.Restrictions // what the playlist forbids while it plays
+}
+
 type Config struct {
 	Playlist []engine.Item
+	// NextPlaylist, when set, is asked for what plays once the Playlist is exhausted (a rotation
+	// of playlists); without it, or when it reports false, the Playlist starts over. It runs in
+	// the Channel's goroutine, so it must not call back into the Channel.
+	NextPlaylist func(context.Context) (Step, bool)
 	// Checkpoint, when set, lets the Channel resume where it stopped.
 	Checkpoint      Checkpointer
 	CheckpointEvery time.Duration // default 5 s
@@ -47,7 +57,7 @@ type Config struct {
 type Checkpoint struct {
 	Current     *engine.Item // the Item that was playing
 	Offset      time.Duration
-	PlaylistPos int           // index of the Playlist Item that comes next
+	PlaylistPos int           // index of the Playlist Item that comes next (len = exhausted)
 	Queue       []engine.Item // queued Items, the one handed to the engine included
 }
 
@@ -97,6 +107,7 @@ type Event struct {
 type pending struct {
 	item         engine.Item
 	fromPlaylist bool
+	restrict     *voting.Restrictions // what the Item's playlist forbids, set for Playlist Items
 }
 
 type Channel struct {
@@ -109,7 +120,7 @@ type Channel struct {
 	// Owned by the goroutine running Run; never touched elsewhere.
 	st       Status
 	queue    []engine.Item
-	pos      int // next Playlist index
+	pos      int // next Playlist index; len(Playlist) means the Playlist is exhausted
 	next     *pending
 	resuming *engine.Item // Item resumed at an offset; played from its start if that fails
 	subs     map[chan Event]struct{}
@@ -119,8 +130,10 @@ type Channel struct {
 	nextVote                *voting.NextVote
 	plVote                  voting.PlaylistVote
 	settings                voting.Settings
-	restrict                voting.Restrictions // what the active playlist forbids
-	nextArmed               bool                // a Next Vote is scheduled for the playing Item
+	restrict                voting.Restrictions  // what the playing Item's playlist forbids
+	plRestrict              voting.Restrictions  // what the playlist Items are picked from forbids
+	loadRestrict            *voting.Restrictions // restrictions of an Item loaded without a pending one
+	nextArmed               bool                 // a Next Vote is scheduled for the playing Item
 	nextOpenAt, nextCloseAt time.Time
 	nextItem                engine.Item
 	cutShort                bool // the current Item was ended early by a skip (so it earns no Skip Chance)
@@ -164,7 +177,7 @@ func (c *Channel) initVoting() {
 	if rnd == nil {
 		rnd = rand.Float64
 	}
-	c.restrict = v.Restrictions
+	c.restrict, c.plRestrict = v.Restrictions, v.Restrictions
 	eff := c.restrict.Apply(c.settings)
 	c.skip = voting.NewSkipVote(eff.Skip, chance, rnd)
 	c.nextVote = voting.NewNextVote(eff.Next)
@@ -227,9 +240,7 @@ func (c *Channel) begin(ctx context.Context) error {
 			c.cfg.Logger.Error("loading checkpoint", "err", err)
 		} else if ok {
 			c.queue = cp.Queue
-			if n := len(c.cfg.Playlist); n > 0 {
-				c.pos = cp.PlaylistPos % n
-			}
+			c.pos = max(0, min(cp.PlaylistPos, len(c.cfg.Playlist)))
 			if cp.Current != nil {
 				it := *cp.Current
 				it.Offset = cp.Offset
@@ -239,8 +250,9 @@ func (c *Channel) begin(ctx context.Context) error {
 			}
 		}
 	}
-	if it, _, ok := c.pickNext(); ok {
-		return c.eng.Load(ctx, it)
+	if p, ok := c.pickNext(ctx); ok {
+		c.loadRestrict = p.restrict
+		return c.eng.Load(ctx, p.item)
 	}
 	c.setState(Slate)
 	return nil
@@ -280,9 +292,13 @@ func (c *Channel) onEvent(ctx context.Context, ev engine.Event) {
 	case engine.ItemStarted:
 		it := ev.Item
 		c.st.Current = &it
+		r := c.loadRestrict
+		c.loadRestrict = nil
 		if c.next != nil && c.next.item.ID == it.ID {
+			r = c.next.restrict
 			c.next = nil // the Item the engine held has started; any other one is still waiting
 		}
+		c.applyItemRestrictions(r)
 		c.resuming = nil
 		c.setState(Playing)
 		if c.next == nil {
@@ -322,29 +338,49 @@ func (c *Channel) onEvent(ctx context.Context, ev engine.Event) {
 
 // handNext gives the engine the Item to play after the current one.
 func (c *Channel) handNext(ctx context.Context) {
-	it, fromPlaylist, ok := c.pickNext()
+	p, ok := c.pickNext(ctx)
 	if !ok {
 		return
 	}
-	if err := c.eng.Enqueue(ctx, it); err != nil {
+	if err := c.eng.Enqueue(ctx, p.item); err != nil {
 		c.st.LastError = err
 		return
 	}
-	c.next = &pending{item: it, fromPlaylist: fromPlaylist}
+	c.next = &p
 }
 
-// pickNext takes the queue head, else the next Playlist Item (wrapping to the start).
-func (c *Channel) pickNext() (it engine.Item, fromPlaylist, ok bool) {
+// pickNext takes the queue head, else the next Playlist Item. An exhausted Playlist is replaced
+// by the next one of the rotation, or starts over.
+func (c *Channel) pickNext(ctx context.Context) (pending, bool) {
 	if len(c.queue) > 0 {
+		var it engine.Item
 		it, c.queue = c.queue[0], c.queue[1:]
-		return it, false, true
+		return pending{item: it}, true
+	}
+	if c.pos >= len(c.cfg.Playlist) {
+		if c.cfg.NextPlaylist != nil {
+			if st, ok := c.cfg.NextPlaylist(ctx); ok {
+				c.cfg.Playlist, c.plRestrict = st.Items, st.Restrictions
+			}
+		}
+		c.pos = 0
 	}
 	if len(c.cfg.Playlist) == 0 {
-		return engine.Item{}, false, false
+		return pending{}, false
 	}
-	it = c.cfg.Playlist[c.pos]
-	c.pos = (c.pos + 1) % len(c.cfg.Playlist)
-	return it, true, true
+	r := c.plRestrict
+	it := c.cfg.Playlist[c.pos]
+	c.pos++
+	return pending{item: it, fromPlaylist: true, restrict: &r}, true
+}
+
+// applyItemRestrictions makes the votes of the Item that just started follow its playlist.
+func (c *Channel) applyItemRestrictions(r *voting.Restrictions) {
+	if r == nil || c.skip == nil {
+		return
+	}
+	c.restrict = *r
+	c.applySettings()
 }
 
 func (c *Channel) setState(s State) {
@@ -365,10 +401,7 @@ func (c *Channel) publish(ev Event) {
 	}
 }
 
-func (c *Channel) unpickedPos() int {
-	n := len(c.cfg.Playlist)
-	return (c.pos + n - 1) % n
-}
+func (c *Channel) unpickedPos() int { return max(0, c.pos-1) }
 
 // do runs fn in the owner goroutine and waits for it.
 func (c *Channel) do(ctx context.Context, fn func(context.Context) error) error {
@@ -392,9 +425,10 @@ func (c *Channel) do(ctx context.Context, fn func(context.Context) error) error 
 func (c *Channel) refill(ctx context.Context) {
 	switch {
 	case c.st.State == Slate:
-		if it, _, ok := c.pickNext(); ok {
+		if p, ok := c.pickNext(ctx); ok {
 			c.setState(Starting)
-			if err := c.eng.Load(ctx, it); err != nil {
+			c.loadRestrict = p.restrict
+			if err := c.eng.Load(ctx, p.item); err != nil {
 				c.st.LastError = err
 			}
 		}
@@ -448,8 +482,8 @@ func (c *Channel) ReplacePlaylist(ctx context.Context, items []engine.Item) erro
 		switch {
 		case held:
 			cand = c.next.item.ID
-		case len(old) > 0:
-			cand = old[c.pos%len(old)].ID
+		case c.pos < len(old):
+			cand = old[c.pos].ID
 		}
 		items = append([]engine.Item{}, items...)
 		c.cfg.Playlist = items
@@ -468,9 +502,11 @@ func (c *Channel) ReplacePlaylist(ctx context.Context, items []engine.Item) erro
 				c.next = nil
 			}
 		case idx >= 0 && held:
-			c.pos = (idx + 1) % len(items) // the held Item stays, the Playlist continues after it
+			c.pos = idx + 1 // the held Item stays, the Playlist continues after it
 		case idx >= 0:
 			c.pos = idx
+		case cand == "" && !held && len(old) > 0:
+			c.pos = len(items) // it was exhausted and still is
 		default:
 			c.pos = min(c.pos, len(items)-1)
 			if held {

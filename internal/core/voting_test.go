@@ -51,7 +51,7 @@ func startVoting(t *testing.T, set voting.Settings, chance float64, rnd float64,
 		SaveChance:   func(c float64) { sv.mu.Lock(); sv.chance = c; sv.mu.Unlock() },
 		SaveSettings: func(s voting.Settings) { sv.mu.Lock(); sv.settings = &s; sv.mu.Unlock() },
 		RecordVoter:  func(v voting.Voter) { sv.mu.Lock(); sv.voters = append(sv.voters, v); sv.mu.Unlock() },
-		ActivatePlaylist: func(_ context.Context, name string) error {
+		QueuePlaylist: func(_ context.Context, name string) error {
 			sv.mu.Lock()
 			sv.activate = append(sv.activate, name)
 			sv.mu.Unlock()

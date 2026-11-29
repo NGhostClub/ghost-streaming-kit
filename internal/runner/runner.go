@@ -166,6 +166,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	}
 	ch := core.New(core.Config{
 		Playlist:        playlist,
+		NextPlaylist:    plays.Next,
 		Checkpoint:      &checkpoints{store: st, resolve: resolve, log: log},
 		CheckpointEvery: cfg.CheckpointEvery,
 		Overlay:         overlay.NowPlaying,
@@ -283,14 +284,6 @@ func votingConfig(ctx context.Context, cfg config.Config, st *store.Store, plays
 				log.Error("recording a voter", "err", err)
 			}
 		},
-		// Activate calls back into the Channel, which is what is calling here: do it on the side
-		ActivatePlaylist: func(_ context.Context, name string) error {
-			go func() {
-				if err := plays.Activate(context.Background(), name); err != nil {
-					log.Error("activating the winning playlist", "playlist", name, "err", err)
-				}
-			}()
-			return nil
-		},
+		QueuePlaylist: plays.QueuePlaylist,
 	}, nil
 }

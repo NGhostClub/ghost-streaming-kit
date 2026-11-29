@@ -65,6 +65,11 @@ Order follows risk and dependency. Each milestone ends with tests and one commit
 - Layout on the host: binaries in `~/cinema/bin`, channel files in `~/cinema/main` (`channel.yaml`, `bot.yaml`, `bot.env`), Library `~/cinema/library.db`, secrets in `~/.cinema-stream.env` (stream address with key) and `~/.cinema-bot.env` (GoodGame chat token). The archive is `/mnt/archive` (ext4, filled by the files session).
 - Not yet: a full reboot test, an Ansible role for the runner (the units are installed by `install.sh`), log rotation of the encoder's own stderr beyond the journal, and a guide for the other side of the work (the files session's archive layout is described by that session). The operator's guide (services, Library, playlists, votes, troubleshooting) is [OPERATIONS.md](OPERATIONS.md).
 
+## M6.5 Rotation (master playlist)
+- A Rotation is an ordered list of playlists played each to its end, round and round (`ctl master set a b c`, `ctl master`, `GET|PUT /master`). `playlists activate X` is a Rotation of one: no separate mode. Decided with the user: whole playlist per step (an "N Items per step" idea was dropped, a separate playlist does that), no resume position per playlist (each visit starts from the first Item), a Playlist Vote winner plays once after the current playlist and the Rotation then goes on from where it was (it no longer activates the winner), nesting is one level. Series are one playlist per show; splitting by season is only for viewers' choice by a Playlist Vote.
+- Core: `Config.NextPlaylist` is asked when the Playlist is exhausted (`PlaylistPos == len`), the playlist's vote restrictions travel with each picked Item and apply when it starts, so the last Item of a playlist keeps its own. Runner: `rotation.go` keeps `{names, idx, one_off}` in the state database; a Channel that predates it rotates its active playlist. A playlist in the rotation or queued cannot be deleted. Unusable (missing, empty) playlists are skipped.
+- Not here: a counter `N/M` in the overlay (separate task), `ctl` cleanup (separate task), chat commands for the Rotation.
+
 ## M8 Portal (separate task, after the core)
 - Own grill-confirmed design in PORTAL.md: Go binary + MediaMTX + Caddy, OAuth, Uplink, viewer UI.
 

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
+	"sync"
 
 	"github.com/NGhostClub/ghost-streaming-kit/internal/api"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/core"
@@ -29,6 +30,8 @@ type Playlists struct {
 	Archive string
 	Channel *core.Channel
 	Log     *slog.Logger
+
+	mu sync.Mutex // the rotation is read and changed by the Channel and by API requests
 }
 
 var _ api.Playlists = (*Playlists)(nil)
@@ -189,22 +192,30 @@ func (p *Playlists) ActiveRestrictions(ctx context.Context) (voting.Restrictions
 }
 
 func (p *Playlists) Delete(ctx context.Context, name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r, err := p.loadRotation(ctx)
+	if err != nil {
+		return err
+	}
 	if active, err := p.Active(ctx); err != nil {
 		return err
-	} else if active == name {
+	} else if active == name || slices.Contains(r.Names, name) || slices.Contains(r.OneOff, name) {
 		return api.ErrActive
 	}
 	return p.Store.DeletePlaylist(ctx, name)
 }
 
-// Activate makes the playlist the one the Channel plays; it starts from the top once the
-// current Item ends.
+// Activate makes the playlist the only one in the rotation: it plays from the top once the
+// current Item ends and then starts over.
 func (p *Playlists) Activate(ctx context.Context, name string) error {
+	return p.SetRotation(ctx, []string{name})
+}
+
+// load starts playing the playlist (its votes restrictions and Items) in the Channel.
+func (p *Playlists) load(ctx context.Context, name string) error {
 	ids, err := p.Store.GetPlaylist(ctx, name)
 	if err != nil {
-		return err
-	}
-	if err := p.Store.Put(ctx, activeKey, name); err != nil {
 		return err
 	}
 	if r, err := p.Options(ctx, name); err == nil {

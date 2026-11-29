@@ -44,8 +44,9 @@ type Credits interface {
 }
 
 var (
-	ErrBadName = errors.New("playlist names are 1-64 characters: letters, digits, space, '_', '.', '-'")
-	ErrActive  = errors.New("that playlist is active; activate another one first")
+	ErrBadName    = errors.New("playlist names are 1-64 characters: letters, digits, space, '_', '.', '-'")
+	ErrNoRotation = errors.New("name at least one playlist")
+	ErrActive     = errors.New("that playlist is playing or in the rotation; change the rotation first")
 )
 
 type PlaylistInfo struct {
@@ -55,8 +56,17 @@ type PlaylistInfo struct {
 	Restrictions voting.Restrictions
 }
 
+// Rotation is the order playlists play in, round and round.
+type Rotation struct {
+	Names   []string
+	Current int      // the entry that played last
+	OneOff  []string // playlists queued to play once, before the rotation goes on
+}
+
 // Playlists are the Channel's named playlists; one of them is active.
 type Playlists interface {
+	Rotation(ctx context.Context) (Rotation, error)
+	SetRotation(ctx context.Context, names []string) error
 	List(ctx context.Context) ([]PlaylistInfo, error)
 	Get(ctx context.Context, name string) ([]engine.Item, error)
 	Put(ctx context.Context, name string, refs []string) error
@@ -144,6 +154,8 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 	route("PUT /playlist", CmdPlaylist, s.putPlaylist)
 	route("GET /library", CmdPlaylist, s.library)
 	route("GET /library/item", CmdPlaylist, s.libraryItem)
+	route("GET /master", CmdPlaylist, s.getMaster)
+	route("PUT /master", CmdPlaylist, s.putMaster)
 	route("GET /playlists", CmdPlaylist, s.listPlaylists)
 	route("GET /playlists/{name}", CmdPlaylist, s.showPlaylist)
 	route("PUT /playlists/{name}", CmdPlaylist, s.changePlaylist(func(pl Playlists) func(context.Context, string, []string) error { return pl.Put }))
@@ -235,7 +247,7 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, library.ErrNotFound), errors.Is(err, store.ErrNoPlaylist):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, ErrBadName):
+	case errors.Is(err, ErrBadName), errors.Is(err, ErrNoRotation):
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, ErrActive):
 		writeError(w, http.StatusConflict, err.Error())
@@ -441,6 +453,37 @@ func (s *Server) libraryItem(w http.ResponseWriter, r *http.Request, _ Principal
 		return
 	}
 	writeJSON(w, http.StatusOK, toLibraryItem(it))
+}
+
+func (s *Server) getMaster(w http.ResponseWriter, r *http.Request, _ Principal) {
+	rot, err := s.Playlists.Rotation(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"playlists": orEmpty(rot.Names), "current": rot.Current, "one_off": orEmpty(rot.OneOff)})
+}
+
+func orEmpty(l []string) []string {
+	if l == nil {
+		return []string{}
+	}
+	return l
+}
+
+func (s *Server) putMaster(w http.ResponseWriter, r *http.Request, p Principal) {
+	var body struct {
+		Playlists []string `json:"playlists"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if err := s.Playlists.SetRotation(r.Context(), body.Playlists); err != nil {
+		fail(w, err)
+		return
+	}
+	s.Logger.Info("rotation set", "by", p.Name, "playlists", body.Playlists)
+	s.getMaster(w, r, p)
 }
 
 func (s *Server) listPlaylists(w http.ResponseWriter, r *http.Request, _ Principal) {

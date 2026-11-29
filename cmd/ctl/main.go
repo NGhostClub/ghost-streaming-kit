@@ -38,8 +38,10 @@ const usage = `usage: ctl [-socket PATH | -url URL -token TOKEN] <command>
   playlists add <name> <item>...
   playlists remove <name> <item>...
   playlists delete <name>
-  playlists activate <name>   play it from the top once the current item ends
+  playlists activate <name>   play only this playlist, from the top once the current item ends (same as: master set <name>)
   playlists options <name> [skip=on|off] [next=on|off]   switch skip and next votes off for a playlist (series, cartoons)
+  master                      the rotation: playlists in the order they play, round and round
+  master set <name>...        play these playlists in this order, each to its end, from the first one
   credits start|end           mark credits at the current position of the playing item
   credits skip                skip past the credits the playing item is in
   votes                       what is being voted on, with the tallies
@@ -127,6 +129,8 @@ func (c *client) dispatch(args []string, stdin io.Reader) error {
 		return c.library(rest)
 	case cmd == "playlists":
 		return c.playlists(rest, stdin)
+	case cmd == "master":
+		return c.master(rest)
 	case cmd == "credits" && len(rest) == 1 && rest[0] == "skip":
 		return c.call("POST", "/credits/skip", nil)
 	case cmd == "votes" && len(rest) == 0:
@@ -429,6 +433,43 @@ func (c *client) playlists(args []string, stdin io.Reader) error {
 		return c.call("POST", path(args[1], "/activate"), nil)
 	}
 	return fmt.Errorf("unknown playlists command (run ctl without arguments for help)")
+}
+
+func (c *client) master(args []string) error {
+	if len(args) >= 2 && args[0] == "set" {
+		if _, err := c.fetch("PUT", "/master", map[string]any{"playlists": args[1:]}); err != nil {
+			return err
+		}
+	} else if len(args) != 0 {
+		return fmt.Errorf("usage: master [set <name>...]")
+	}
+	raw, err := c.fetch("GET", "/master", nil)
+	if err != nil {
+		return err
+	}
+	var out struct {
+		Playlists []string
+		Current   int
+		OneOff    []string `json:"one_off"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return err
+	}
+	if len(out.Playlists) == 0 {
+		fmt.Fprintln(c.out, "no rotation yet: activate a playlist or run: master set <name>...")
+		return nil
+	}
+	for i, n := range out.Playlists {
+		mark := " "
+		if i == out.Current {
+			mark = "*"
+		}
+		fmt.Fprintf(c.out, "%s %d. %s\n", mark, i+1, n)
+	}
+	if len(out.OneOff) > 0 {
+		fmt.Fprintf(c.out, "next, once: %s\n", strings.Join(out.OneOff, ", "))
+	}
+	return nil
 }
 
 func (c *client) outputs() error {

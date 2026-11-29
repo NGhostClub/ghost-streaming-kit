@@ -27,8 +27,8 @@ type VotingConfig struct {
 	SaveChance   func(float64)
 	SaveSettings func(voting.Settings)
 	RecordVoter  func(voting.Voter)
-	// ActivatePlaylist plays the winner of a Playlist Vote; the Channel does not know playlist names.
-	ActivatePlaylist func(ctx context.Context, name string) error
+	// QueuePlaylist plays the winner of a Playlist Vote once, after the current playlist; the Channel does not know playlist names.
+	QueuePlaylist func(ctx context.Context, name string) error
 }
 
 // VoteEvent says what happened in a vote.
@@ -197,10 +197,10 @@ func (c *Channel) applyNextWinner(ctx context.Context, w engine.Item) {
 
 func (c *Channel) finishPlaylistVote(ctx context.Context, name string) {
 	c.publish(Event{Type: EvVote, Vote: &VoteEvent{Kind: "playlist", Action: "winner", Winner: name}})
-	if name == "" || c.cfg.Voting.ActivatePlaylist == nil {
+	if name == "" || c.cfg.Voting.QueuePlaylist == nil {
 		return
 	}
-	if err := c.cfg.Voting.ActivatePlaylist(ctx, name); err != nil {
+	if err := c.cfg.Voting.QueuePlaylist(ctx, name); err != nil {
 		c.st.LastError = err
 		return
 	}
@@ -340,7 +340,13 @@ func (c *Channel) SetRestrictions(ctx context.Context, r voting.Restrictions) er
 		return ErrVotingOff
 	}
 	return c.do(ctx, func(context.Context) error {
-		c.restrict = r
+		c.restrict, c.plRestrict = r, r
+		if c.next != nil && c.next.fromPlaylist {
+			c.next.restrict = &r
+		}
+		if c.loadRestrict != nil {
+			c.loadRestrict = &r
+		}
 		c.applySettings()
 		return nil
 	})

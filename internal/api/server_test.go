@@ -71,7 +71,7 @@ func newRig(t *testing.T, matrix api.Matrix, playlist ...string) *rig {
 	settings := voting.DefaultSettings()
 	settings.Skip.Enabled, settings.Next.Enabled = true, true
 	ch := core.New(core.Config{Playlist: pl, Voting: &core.VotingConfig{Settings: settings, Rand: func() float64 { return 0 },
-		ActivatePlaylist: func(context.Context, string) error { return nil }}},
+		QueuePlaylist: func(context.Context, string) error { return nil }}},
 		eng, clock.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)))
 	plays.Channel = ch
 	runCtx, cancel := context.WithCancel(ctx)

@@ -601,3 +601,56 @@ func TestAnItemQueuedWhileTheFirstOneLoadsIsNotLost(t *testing.T) {
 	h.started("x")
 	h.eventually("then the Playlist", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "b" })
 }
+
+func TestExhaustedPlaylistGivesWayToTheNextOneOfTheRotation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng := fake.New()
+	clk := clock.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	steps := [][]engine.Item{{item("x"), item("y")}, {item("a"), item("b")}}
+	calls := 0
+	ch := core.New(core.Config{
+		Playlist: []engine.Item{item("a"), item("b")},
+		NextPlaylist: func(context.Context) (core.Step, bool) {
+			calls++
+			return core.Step{Items: steps[(calls-1)%2]}, true
+		},
+	}, eng, clk)
+	go ch.Run(ctx)
+	h := &harness{t: t, ch: ch, eng: eng, clk: clk, ctx: ctx}
+
+	for _, id := range []string{"a", "b", "x", "y", "a"} {
+		h.started(id)
+	}
+	if calls != 2 {
+		t.Fatalf("the rotation was asked %d times, want 2 (after b and after y)", calls)
+	}
+}
+
+func TestEditingAnExhaustedPlaylistDoesNotRewindIt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng := fake.New()
+	clk := clock.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	calls := 0
+	ch := core.New(core.Config{
+		Playlist: []engine.Item{item("a")},
+		NextPlaylist: func(context.Context) (core.Step, bool) {
+			calls++
+			return core.Step{Items: []engine.Item{item("n")}}, true
+		},
+	}, eng, clk)
+	go ch.Run(ctx)
+	h := &harness{t: t, ch: ch, eng: eng, clk: clk, ctx: ctx}
+
+	h.started("a")
+	h.eventually("n held", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "n" })
+	if err := ch.ReplacePlaylist(ctx, []engine.Item{item("n"), item("m")}); err != nil {
+		t.Fatal(err)
+	}
+	h.started("n")
+	s := h.eventually("m next", func(s core.Status) bool { return s.Next != nil })
+	if s.Next.ID != "m" || calls != 1 {
+		t.Fatalf("next = %s after %d rotation calls, want m after 1", s.Next.ID, calls)
+	}
+}

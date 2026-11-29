@@ -46,6 +46,10 @@ _Avoid_: Skip credits vote
 Ordered set of Items a Channel plays from; restarts from the beginning when exhausted. Playlists can be grouped into a Playlist of Playlists.
 _Avoid_: Queue (queue = Items already chosen to play next)
 
+**Rotation** (master playlist):
+Ordered list of Playlists a Channel plays one after another, each to its end, round and round; activating a single Playlist is a Rotation of one. A Playlist Vote winner plays once after the current Playlist and the Rotation then goes on.
+_Avoid_: Playlist of Playlists (nesting is not built)
+
 ## Roles
 
 **Admin**:

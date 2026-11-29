@@ -54,7 +54,7 @@ func newPlRig(t *testing.T, configured ...string) *plRig {
 		t.Fatal(err)
 	}
 	eng := fake.New()
-	ch := core.New(core.Config{Playlist: items}, eng, clock.NewFake(time.Time{}))
+	ch := core.New(core.Config{Playlist: items, NextPlaylist: pl.Next}, eng, clock.NewFake(time.Time{}))
 	pl.Channel = ch
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
@@ -233,5 +233,108 @@ func TestPlaylistOptionsFollowTheActivePlaylist(t *testing.T) {
 	}
 	if err := r.pl.SetOptions(ctx, "nope", voting.Restrictions{}); !errors.Is(err, store.ErrNoPlaylist) {
 		t.Fatalf("unknown playlist: %v", err)
+	}
+}
+
+// play starts the Item the Channel holds as next and returns what it holds after that.
+func (r *plRig) playNext(t *testing.T, title string) string {
+	t.Helper()
+	ctx := context.Background()
+	waitFor(t, func() bool { s, _ := r.ch.Status(ctx); return s.Next != nil || s.State == core.Starting })
+	s, _ := r.ch.Status(ctx)
+	var it engine.Item
+	if s.Next != nil {
+		it = *s.Next
+	} else if got := r.eng.Loaded(); len(got) > 0 {
+		it = got[len(got)-1]
+	}
+	if it.Title != title {
+		t.Fatalf("up next = %q, want %q", it.Title, title)
+	}
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: it})
+	waitFor(t, func() bool {
+		s, _ := r.ch.Status(ctx)
+		return s.Current != nil && s.Current.ID == it.ID && s.Next != nil
+	})
+	s, _ = r.ch.Status(ctx)
+	return s.Next.Title
+}
+
+func TestRotationPlaysEachPlaylistToItsEndThenTheNext(t *testing.T) {
+	ctx := context.Background()
+	r := newPlRig(t)
+	for name, refs := range map[string][]string{"p1": {"a.mkv", "b.mkv"}, "p2": {"c.mkv"}, "p3": {"d.mkv"}} {
+		if err := r.pl.Put(ctx, name, refs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.pl.SetRotation(ctx, []string{"p1", "p2", "p3"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { s, _ := r.ch.Status(ctx); return s.State == core.Starting })
+	for _, step := range [][2]string{{"a.mkv", "b.mkv"}, {"b.mkv", "c.mkv"}, {"c.mkv", "d.mkv"}, {"d.mkv", "a.mkv"}, {"a.mkv", "b.mkv"}} {
+		if got := r.playNext(t, step[0]); got != step[1] {
+			t.Fatalf("after %s next = %s, want %s", step[0], got, step[1])
+		}
+	}
+	if got := r.names(); !reflect.DeepEqual(got, []string{"p1*", "p2", "p3"}) {
+		t.Fatalf("playlists = %v, want p1 playing again", got)
+	}
+}
+
+func TestQueuedPlaylistPlaysOnceThenTheRotationGoesOn(t *testing.T) {
+	ctx := context.Background()
+	r := newPlRig(t)
+	for name, refs := range map[string][]string{"p1": {"a.mkv", "b.mkv"}, "p2": {"c.mkv"}, "once": {"d.mkv"}} {
+		if err := r.pl.Put(ctx, name, refs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.pl.SetRotation(ctx, []string{"p1", "p2"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { s, _ := r.ch.Status(ctx); return s.State == core.Starting })
+	r.playNext(t, "a.mkv")
+	if err := r.pl.QueuePlaylist(ctx, "once"); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range [][2]string{{"b.mkv", "d.mkv"}, {"d.mkv", "c.mkv"}, {"c.mkv", "a.mkv"}} {
+		if got := r.playNext(t, step[0]); got != step[1] {
+			t.Fatalf("after %s next = %s, want %s", step[0], got, step[1])
+		}
+	}
+	rot, _ := r.pl.Rotation(ctx)
+	if len(rot.OneOff) != 0 {
+		t.Fatalf("the queued playlist stayed queued: %v", rot.OneOff)
+	}
+}
+
+func TestActivateIsARotationOfOneAndAPlaylistInTheRotationCannotBeDeleted(t *testing.T) {
+	ctx := context.Background()
+	r := newPlRig(t, "a.mkv")
+	if err := r.pl.Put(ctx, "night", []string{"c.mkv"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.pl.SetRotation(ctx, []string{"main", "night"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.pl.Delete(ctx, "night"); !errors.Is(err, api.ErrActive) {
+		t.Fatalf("deleting a rotation member: %v", err)
+	}
+	if err := r.pl.Activate(ctx, "night"); err != nil {
+		t.Fatal(err)
+	}
+	rot, _ := r.pl.Rotation(ctx)
+	if !reflect.DeepEqual(rot.Names, []string{"night"}) {
+		t.Fatalf("rotation = %v, want [night]", rot.Names)
+	}
+	if err := r.pl.Delete(ctx, "main"); err != nil {
+		t.Fatalf("a playlist outside the rotation can go: %v", err)
+	}
+	if err := r.pl.SetRotation(ctx, nil); !errors.Is(err, api.ErrNoRotation) {
+		t.Fatalf("empty rotation: %v", err)
+	}
+	if err := r.pl.SetRotation(ctx, []string{"night", "gone"}); !errors.Is(err, store.ErrNoPlaylist) {
+		t.Fatalf("unknown member: %v", err)
 	}
 }
