@@ -53,6 +53,6 @@ Constraints found, to carry into the Go implementation:
 - Two writers (video, audio) feeding the FIFOs must not wait on each other: a barrier deadlocked after a skip, and a single merged writer stalled at start. Each writer pads its own stream to the item's target duration (the item duration, or the cut time on a skip) with black frames or silence.
 - Feed audio in video-frame-sized units (1600 samples at 30 fps) so the two streams stay in step.
 - `drawtext` with a text file needs `expansion=none`, otherwise a `%` in the text fails the filter graph. Newlines render as a missing-glyph box; use one line per file or check the font.
-- Decoder audio came out 60–90 ms short per item (padded with silence); cause not investigated.
+- Decoder audio came out 60–90 ms short per item. Cause: the live single-pass `loudnorm` filter does not flush its look-ahead at EOF, so it drops the last ~65–90 ms (no loss at the start, no sync shift; without `loudnorm` the length is exact, and `apad` does not recover it). Padding with silence hides it. Better: measure loudness at ingest (ebur128) into the Library and apply a fixed `volume` gain per Item at runtime, which also avoids the dynamic pumping of single-pass `loudnorm`.
 - Skip: next decoder cold-starts in about 0.2 s while the encoder is starved; this is the gap the Slate/black filler must cover.
 - Not tested: forced-sub `-ss` offset, HDR, interlaced, long runs, mid-item crash resume, MediaMTX/HLS.
