@@ -1,0 +1,58 @@
+// Package engine is the Playout Engine port. Queue and voting logic live above it, in core;
+// implementations (ffmpeg, fakes) live in subpackages.
+package engine
+
+import (
+	"context"
+	"time"
+)
+
+// Item is one playable entry handed to the engine.
+type Item struct {
+	ID         string
+	Path       string
+	Title      string
+	AudioTrack int
+	Offset     time.Duration
+}
+
+// Overlay is the data the engine renders over the stream.
+type Overlay struct {
+	Text string
+}
+
+type Status struct {
+	Current  *Item
+	Position time.Duration
+}
+
+type EventKind int
+
+const (
+	ItemStarted EventKind = iota + 1
+	ItemEnded
+	// ItemFailed means the item could not be played; the engine carries on exactly as after ItemEnded.
+	ItemFailed
+)
+
+type Event struct {
+	Kind EventKind
+	Item Item
+	Err  error // set for ItemFailed
+}
+
+// Engine plays one Item at a time. When the current Item ends it starts the Item given to
+// Enqueue, or shows the Slate and keeps running if there is none, without a round trip to the
+// caller (this is what keeps the stream gapless).
+type Engine interface {
+	// Load starts the Item at once, replacing whatever is playing.
+	Load(ctx context.Context, it Item) error
+	// Skip ends the current Item as if it had finished.
+	Skip(ctx context.Context) error
+	// Enqueue sets the Item to play after the current one, replacing any pending Item.
+	Enqueue(ctx context.Context, it Item) error
+	SetOverlay(ctx context.Context, o Overlay) error
+	Status() Status
+	// Events delivers ItemStarted, ItemEnded and ItemFailed in order.
+	Events() <-chan Event
+}
