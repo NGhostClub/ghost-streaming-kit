@@ -147,8 +147,9 @@ func TestAFailingOutputReconnectsWhileTheOthersKeepGoing(t *testing.T) {
 			flaky = s
 		}
 	}
-	if flaky.Restarts < 2 || !strings.Contains(flaky.LastError, "exit status 1") {
-		t.Fatalf("flaky = %+v, want at least 2 restarts and the exit error", flaky)
+	// how the failure shows depends on timing: the exit status, or a write to the dead pipe first
+	if flaky.Restarts < 2 || (!strings.Contains(flaky.LastError, "exit status 1") && !strings.Contains(flaky.LastError, "broken pipe")) {
+		t.Fatalf("flaky = %+v, want at least 2 restarts and the reason", flaky)
 	}
 	got := read(t, filepath.Join(dir, "flaky.ts"))
 	if len(got) <= 6000 {
