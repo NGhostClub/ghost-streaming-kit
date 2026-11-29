@@ -2,6 +2,7 @@ package ffmpeg
 
 import (
 	"context"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -43,13 +44,19 @@ func TestIntegrationSpikePlaylist(t *testing.T) {
 	media := os.Getenv("MEDIA_DIR")
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out.ts")
-	eng, err := New(Config{Output: out, WorkDir: filepath.Join(dir, "work")})
+	eng, err := New(Config{WorkDir: filepath.Join(dir, "work")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	file, err := os.Create(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := make(chan struct{})
+	go func() { io.Copy(file, eng.Streams()[0]); file.Close(); close(copied) }()
 	items := []engine.Item{
 		{ID: "a", Path: filepath.Join(media, "a.mp4"), Duration: 20 * time.Second},
 		{ID: "b", Path: filepath.Join(media, "b.avi"), Duration: 20 * time.Second},
@@ -93,6 +100,7 @@ loop:
 	if err := eng.Close(); err != nil {
 		t.Fatal(err)
 	}
+	<-copied
 	t.Logf("events: %v", got)
 
 	for _, s := range []struct {

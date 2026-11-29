@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -90,5 +91,41 @@ func TestCheckpointsRoundTripAndDropItemsGoneFromTheLibrary(t *testing.T) {
 	}
 	if len(cp.Queue) != 1 || cp.Queue[0].Path != "/arc/b.mkv" {
 		t.Fatalf("queue = %+v, want only b (the other id is gone)", cp.Queue)
+	}
+}
+
+func TestRenditionsShareAnEncodeWhenOutputsAgree(t *testing.T) {
+	cfg := config.Config{
+		Encode: config.Encode{VideoKbps: 5000},
+		Outputs: []config.Output{
+			{Name: "twitch", URL: "rtmp://t/app/k"},
+			{Name: "youtube", URL: "rtmps://y/live2/k", Encode: &config.Encode{}}, // an empty override is no override
+			{Name: "low", URL: "srt://h:1", Encode: &config.Encode{Width: 1280, Height: 720, VideoKbps: 3000}},
+			{Name: "low2", URL: "srt://h:2", Encode: &config.Encode{Width: 1280, Height: 720, VideoKbps: 3000}},
+			{Name: "tiny", URL: "srt://h:3", Encode: &config.Encode{Width: 640, Height: 360, VideoKbps: 800}},
+			{Name: "same-as-main", URL: "srt://h:4", Encode: &config.Encode{VideoKbps: 5000}},
+		},
+	}
+	canonical, extra, specs := renditions(cfg)
+	if canonical.Width != 1920 || canonical.VideoKbps != 5000 {
+		t.Fatalf("canonical = %+v", canonical)
+	}
+	if len(extra) != 2 || extra[0].Width != 1280 || extra[0].VideoKbps != 3000 || extra[0].FPS != 30 || extra[1].Width != 640 {
+		t.Fatalf("extra = %+v, want the 720p and 360p renditions once each", extra)
+	}
+	got := map[string]int{}
+	for _, s := range specs {
+		got[s.Name] = s.Rendition
+	}
+	want := map[string]int{"twitch": 0, "youtube": 0, "low": 1, "low2": 1, "tiny": 2, "same-as-main": 0}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("renditions = %v, want %v", got, want)
+	}
+}
+
+func TestSingleOutputShorthandBecomesMain(t *testing.T) {
+	_, extra, specs := renditions(config.Config{Output: "/o.ts"})
+	if len(extra) != 0 || len(specs) != 1 || specs[0].Name != "main" || specs[0].URL != "/o.ts" || specs[0].Rendition != 0 {
+		t.Fatalf("extra=%v specs=%+v", extra, specs)
 	}
 }

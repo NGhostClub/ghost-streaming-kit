@@ -55,12 +55,57 @@ checkpoint_every: 10s
 	}
 }
 
+func TestOutputsAndTheSingleOutputShorthand(t *testing.T) {
+	base := strings.Replace(minimal, "output: %s\n", "", 1)
+	one, err := config.Load(write(t, base+"output: /o.ts\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := one.AllOutputs(); len(got) != 1 || got[0].Name != "main" || got[0].URL != "/o.ts" {
+		t.Fatalf("shorthand = %+v", got)
+	}
+
+	t.Setenv("TWITCH_KEY", "live_1")
+	many, err := config.Load(write(t, base+`outputs:
+  - name: twitch
+    url: rtmp://live.twitch.tv/app/${TWITCH_KEY}
+  - name: low
+    url: srt://h:1
+    format: mpegts
+    encode: {width: 1280, height: 720, video_kbps: 3000}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := many.AllOutputs()
+	if len(got) != 2 || got[0].URL != "rtmp://live.twitch.tv/app/live_1" || got[1].Encode == nil || got[1].Encode.Width != 1280 {
+		t.Fatalf("outputs = %+v", got)
+	}
+}
+
+func TestOutputsAreValidated(t *testing.T) {
+	base := strings.Replace(minimal, "output: %s\n", "", 1)
+	for name, tail := range map[string]string{
+		"neither":     "",
+		"both":        "output: /o.ts\noutputs:\n  - {name: a, url: /a.ts}\n",
+		"no name":     "outputs:\n  - {url: /a.ts}\n",
+		"bad name":    "outputs:\n  - {name: \"a/b\", url: /a.ts}\n",
+		"duplicate":   "outputs:\n  - {name: a, url: /a.ts}\n  - {name: a, url: /b.ts}\n",
+		"no url":      "outputs:\n  - {name: a}\n",
+		"unknown fmt": "outputs:\n  - {name: a, url: /a.ts, format: mp4}\n",
+	} {
+		if _, err := config.Load(write(t, base+tail)); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
+	}
+}
+
 func TestLoadRejectsMissingRequiredFields(t *testing.T) {
 	_, err := config.Load(write(t, "channel: main\n"))
 	if err == nil {
 		t.Fatal("want an error")
 	}
-	for _, f := range []string{"archive", "library", "state", "workdir", "output"} {
+	for _, f := range []string{"archive", "library", "state", "workdir", "output (or outputs)"} {
 		if !strings.Contains(err.Error(), f+" is required") {
 			t.Errorf("error %q lacks %s", err, f)
 		}

@@ -140,7 +140,6 @@ func newRig(t *testing.T, env ...string) *rig {
 	r := &rig{t: t, stats: filepath.Join(dir, "stats.json")}
 	eng, err := New(Config{
 		Encode:  Encode{Width: helperW, Height: helperH, FPS: helperFPS, VideoKbps: 100, Preset: "p4", AudioKbps: 64, SampleRate: helperRate},
-		Output:  filepath.Join(dir, "out.ts"),
 		WorkDir: filepath.Join(dir, "work"),
 		FFmpeg:  []string{os.Args[0], "-test.run=TestHelperProcess", "--"},
 		Env:     append([]string{"GO_WANT_HELPER=1", "HELPER_STATS=" + r.stats}, env...),

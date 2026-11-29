@@ -4,7 +4,14 @@ archive: /mnt/archive            # Library paths are relative to this
 library: /var/lib/cinema/library.db
 state: /var/lib/cinema/main/state.db
 workdir: /var/lib/cinema/main/work
-output: srt://portal.example.com:9710?mode=caller&streamid=publish:main&passphrase=${SRT_PASSPHRASE}
+outputs:                         # or `output: <url>` for a single Output named main
+  - name: twitch
+    url: rtmp://live.twitch.tv/app/${TWITCH_KEY}      # rtmp(s) is sent as flv, everything else as mpegts
+  - name: portal
+    url: srt://portal.example.com:9710?mode=caller&streamid=publish:main&passphrase=${SRT_PASSPHRASE}
+  - name: youtube-720
+    url: rtmps://a.rtmps.youtube.com:443/live2/${YOUTUBE_KEY}
+    encode: {width: 1280, height: 720, video_kbps: 3000}   # its own rendition: one more NVENC session
 encode:                          # all optional, these are the defaults
   width: 1920
   height: 1080

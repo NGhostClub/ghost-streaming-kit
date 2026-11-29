@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,6 +57,7 @@ type Engine struct {
 	decs  map[*decoder]struct{}
 
 	overlayPath string
+	streams     []io.Reader // MPEG-TS of each rendition, read by the Output fan-out
 	vout, aout  *os.File
 	enc         *exec.Cmd
 	encDone     chan struct{}
@@ -117,12 +119,27 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.enc = exec.Command(e.cfg.FFmpeg[0], args...)
 	e.enc.Env = append(os.Environ(), e.cfg.Env...)
 	e.enc.Stderr = os.Stderr
-	if err := e.enc.Start(); err != nil {
+	// our own pipes, not StdoutPipe: Wait closes those, and the fan-out may still be reading the tail
+	var writers []*os.File
+	for i := 0; i <= len(e.cfg.Extra); i++ {
+		r, w, err := os.Pipe()
+		if err != nil {
+			return err
+		}
+		e.streams = append(e.streams, r)
+		writers = append(writers, w)
+	}
+	e.enc.Stdout = writers[0]
+	e.enc.ExtraFiles = writers[1:] // descriptors 3 and up
+	err := e.enc.Start()
+	for _, w := range writers {
+		w.Close()
+	}
+	if err != nil {
 		return err
 	}
 	// O_RDWR: a write-only open would block until the encoder opens the FIFO, and the encoder
 	// probes its first input before it opens the second.
-	var err error
 	if e.vout, err = openFIFO(vf); err != nil {
 		return err
 	}
@@ -149,13 +166,19 @@ func (e *Engine) Start(ctx context.Context) error {
 
 // openFIFO opens a FIFO read-write and non-blocking, so Go's poller manages it and Close can
 // interrupt a Write stuck on a full FIFO (a blocking descriptor would not be interrupted).
+// O_CLOEXEC matters: without it every process started later (an Output's ffmpeg lives for hours)
+// inherits the write end, and the encoder never sees EOF while one of them is alive.
 func openFIFO(path string) (*os.File, error) {
-	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_NONBLOCK, 0)
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	return os.NewFile(uintptr(fd), path), nil
 }
+
+// Streams returns the MPEG-TS of each rendition (the canonical one first); valid after Start.
+// They end when the encoder exits.
+func (e *Engine) Streams() []io.Reader { return e.streams }
 
 // Wait blocks until the encoder has exited and returns its error (nil after a clean Close).
 func (e *Engine) Wait() error {

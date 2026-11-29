@@ -13,6 +13,7 @@ import (
 	"github.com/NGhostClub/ghost-streaming-kit/internal/core"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/engine"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/library"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/outputs"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/store"
 )
 
@@ -61,6 +62,11 @@ type Catalog interface {
 	ByPath(ctx context.Context, path string) (library.Item, error)
 }
 
+// OutputStatus reports how each Output is doing.
+type OutputStatus interface {
+	Status() []outputs.Status
+}
+
 type Tokens interface {
 	CreateToken(ctx context.Context, name, role string) (string, error)
 	ListTokens(ctx context.Context) ([]store.Token, error)
@@ -75,6 +81,7 @@ type Options struct {
 	Library   Credits
 	Catalog   Catalog
 	Playlists Playlists
+	Outputs   OutputStatus
 	Tokens    Tokens
 	Resolve   Resolver
 	Matrix    Matrix // nil means DefaultMatrix
@@ -116,6 +123,7 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 	route("GET /health", CmdStatus, s.status)
 	route("GET /events", CmdEvents, s.events)
 	route("POST /skip", CmdSkip, s.skip)
+	route("GET /outputs", CmdStatus, s.outputsStatus)
 	route("GET /queue", CmdStatus, s.queue)
 	route("POST /queue", CmdEnqueue, s.enqueue)
 	route("GET /playlist", CmdPlaylist, s.getPlaylist)
@@ -225,6 +233,25 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request, _ Principal) {
 		return
 	}
 	writeJSON(w, http.StatusOK, toStatus(st))
+}
+
+func (s *Server) outputsStatus(w http.ResponseWriter, _ *http.Request, _ Principal) {
+	type oj struct {
+		Name      string    `json:"name"`
+		Rendition int       `json:"rendition"`
+		State     string    `json:"state"`
+		Since     time.Time `json:"since"`
+		Restarts  int       `json:"restarts"`
+		Dropped   int64     `json:"dropped"`
+		LastError string    `json:"last_error,omitempty"`
+	}
+	out := []oj{}
+	if s.Outputs != nil {
+		for _, o := range s.Outputs.Status() {
+			out = append(out, oj{o.Name, o.Rendition, string(o.State), o.Since, o.Restarts, o.Dropped, o.LastError})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"outputs": out})
 }
 
 func (s *Server) skip(w http.ResponseWriter, r *http.Request, p Principal) {

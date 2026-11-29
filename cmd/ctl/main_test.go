@@ -165,3 +165,16 @@ func TestPlaylistsListAndShow(t *testing.T) {
 		t.Fatalf("show = %q", out)
 	}
 }
+
+func TestOutputsTable(t *testing.T) {
+	_, out, _, rc := ctlRun(t, 200, `{"outputs":[{"name":"twitch","rendition":0,"state":"running","restarts":0,"dropped":0},
+		{"name":"low","rendition":1,"state":"backoff","restarts":3,"dropped":40,"last_error":"Connection refused"}]}`, "", "outputs")
+	if rc != 0 {
+		t.Fatalf("rc=%d", rc)
+	}
+	for _, want := range []string{"twitch           running  rendition 0  restarts 0  dropped 0", "low              backoff  rendition 1  restarts 3  dropped 40", "last error: Connection refused"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}

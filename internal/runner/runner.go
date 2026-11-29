@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/NGhostClub/ghost-streaming-kit/internal/api"
@@ -19,6 +20,7 @@ import (
 	"github.com/NGhostClub/ghost-streaming-kit/internal/engine"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/engine/ffmpeg"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/library"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/outputs"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/overlay"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/store"
 )
@@ -47,21 +49,43 @@ func ItemFromLibrary(archive string, it library.Item) engine.Item {
 	return out
 }
 
-func encodeFrom(c config.Encode) ffmpeg.Encode {
-	e := ffmpeg.DefaultEncode()
+// merge returns base with every non-zero field of over applied.
+func merge(base ffmpeg.Encode, over config.Encode) ffmpeg.Encode {
 	for _, f := range []struct {
 		from int
 		to   *int
-	}{{c.Width, &e.Width}, {c.Height, &e.Height}, {c.FPS, &e.FPS}, {c.VideoKbps, &e.VideoKbps},
-		{c.AudioKbps, &e.AudioKbps}, {c.SampleRate, &e.SampleRate}} {
+	}{{over.Width, &base.Width}, {over.Height, &base.Height}, {over.FPS, &base.FPS}, {over.VideoKbps, &base.VideoKbps},
+		{over.AudioKbps, &base.AudioKbps}, {over.SampleRate, &base.SampleRate}} {
 		if f.from != 0 {
 			*f.to = f.from
 		}
 	}
-	if c.Preset != "" {
-		e.Preset = c.Preset
+	if over.Preset != "" {
+		base.Preset = over.Preset
 	}
-	return e
+	return base
+}
+
+func encodeFrom(c config.Encode) ffmpeg.Encode { return merge(ffmpeg.DefaultEncode(), c) }
+
+// renditions works out which encodes the Outputs need: the canonical one, plus one for each
+// distinct override. Outputs with the same effective encode share a rendition.
+func renditions(cfg config.Config) (canonical ffmpeg.Encode, extra []ffmpeg.Encode, specs []outputs.Spec) {
+	canonical = encodeFrom(cfg.Encode)
+	for _, o := range cfg.AllOutputs() {
+		idx := 0
+		if o.Encode != nil {
+			if eff := merge(canonical, *o.Encode); eff != canonical {
+				idx = slices.Index(extra, eff) + 1
+				if idx == 0 {
+					extra = append(extra, eff)
+					idx = len(extra)
+				}
+			}
+		}
+		specs = append(specs, outputs.Spec{Name: o.Name, URL: o.URL, Format: o.Format, Rendition: idx})
+	}
+	return canonical, extra, specs
 }
 
 // Run plays the Channel until ctx is cancelled (a clean stop, returns nil) or the encoder dies
@@ -102,12 +126,12 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		return err
 	}
 
-	eng, err := ffmpeg.New(ffmpeg.Config{
-		Encode: encodeFrom(cfg.Encode), Output: cfg.Output, WorkDir: cfg.WorkDir, Logger: log,
-	})
+	canonical, extra, specs := renditions(cfg)
+	eng, err := ffmpeg.New(ffmpeg.Config{Encode: canonical, Extra: extra, WorkDir: cfg.WorkDir, Logger: log})
 	if err != nil {
 		return err
 	}
+	fan := outputs.New(outputs.Config{Logger: log}, specs)
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	if err := eng.Start(runCtx); err != nil {
@@ -118,6 +142,11 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 			cancel(fmt.Errorf("encoder exited: %w", err))
 		}
 	}()
+	// not tied to runCtx: on a stop the Outputs must still receive what the encoder flushes
+	fanCtx, fanCancel := context.WithCancel(context.Background())
+	defer fanCancel()
+	fanDone := make(chan struct{})
+	go func() { fan.Run(fanCtx, eng.Streams()); close(fanDone) }()
 
 	ch := core.New(core.Config{
 		Playlist:        playlist,
@@ -128,16 +157,26 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	}, eng, clock.Real{})
 	plays.Channel = ch
 	apiSrv := api.New(api.Options{Channel: ch, Library: lib, Catalog: lib, Playlists: plays, Tokens: st,
-		Resolve: resolveRef, Matrix: matrix, Logger: log})
+		Outputs: fan, Resolve: resolveRef, Matrix: matrix, Logger: log})
 	stopAPI, err := serveAPI(cfg, apiSrv, st, log)
 	if err != nil {
 		cancel(err)
 		eng.Close()
+		fanCancel()
 		return err
 	}
 	runErr := ch.Run(runCtx)
 	stopAPI() // after Run: it closes the event streams, so Shutdown does not wait for them
+	t0 := time.Now()
 	closeErr := eng.Close()
+	log.Info("engine closed", "took", time.Since(t0).Round(time.Millisecond))
+	select { // the encoder has flushed; let the Outputs write out the rest
+	case <-fanDone:
+	case <-time.After(15 * time.Second):
+		fanCancel()
+		<-fanDone
+	}
+	log.Info("outputs closed", "took", time.Since(t0).Round(time.Millisecond))
 
 	if cause := context.Cause(runCtx); ctx.Err() == nil && cause != nil {
 		runErr = errors.Join(runErr, cause)

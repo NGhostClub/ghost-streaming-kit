@@ -38,6 +38,7 @@ const usage = `usage: ctl [-socket PATH | -url URL -token TOKEN] <command>
   playlists delete <name>
   playlists activate <name>   play it from the top once the current item ends
   credits start|end           mark credits at the current position of the playing item
+  outputs                     how each Output is doing
   events                      follow events until interrupted
   token list                  list API tokens (unix socket only)
   token create <name> <role>  make a token for admin, moderator or viewer
@@ -116,6 +117,8 @@ func (c *client) dispatch(args []string, stdin io.Reader) error {
 		return c.playlists(rest, stdin)
 	case cmd == "credits" && len(rest) == 1 && (rest[0] == "start" || rest[0] == "end"):
 		return c.call("POST", "/credits", map[string]string{"kind": rest[0]})
+	case cmd == "outputs" && len(rest) == 0:
+		return c.outputs()
 	case cmd == "events" && len(rest) == 0:
 		return c.events()
 	case cmd == "token" && len(rest) == 1 && rest[0] == "list":
@@ -373,4 +376,32 @@ func (c *client) playlists(args []string, stdin io.Reader) error {
 		return c.call("POST", path(args[1], "/activate"), nil)
 	}
 	return fmt.Errorf("unknown playlists command (run ctl without arguments for help)")
+}
+
+func (c *client) outputs() error {
+	raw, err := c.fetch("GET", "/outputs", nil)
+	if err != nil {
+		return err
+	}
+	var out struct {
+		Outputs []struct {
+			Name      string
+			Rendition int
+			State     string
+			Restarts  int
+			Dropped   int64
+			LastError string `json:"last_error"`
+		}
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return err
+	}
+	for _, o := range out.Outputs {
+		line := fmt.Sprintf("%-16s %-8s rendition %d  restarts %d  dropped %d", o.Name, o.State, o.Rendition, o.Restarts, o.Dropped)
+		if o.LastError != "" {
+			line += "\n                 last error: " + o.LastError
+		}
+		fmt.Fprintln(c.out, line)
+	}
+	return nil
 }

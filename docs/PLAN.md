@@ -32,6 +32,13 @@ Order follows risk and dependency. Each milestone ends with tests and one commit
 - Done: on the homelab, browse and filter the Library, create/extend/activate playlists with the 409 and 404 cases, the active playlist and the playing Item survive a restart, and a frame of the output shows "b | 0:06 / 0:20 | next: c".
 - Not here: Playlist of Playlists (groups) and Playlist Vote, which belong to M5; editing titles; playlists from queries (e.g. "all items matching X").
 
+## M4c Output profiles
+- `internal/outputs`: the encoder writes each rendition as MPEG-TS to a pipe, the runner feeds one supervised `ffmpeg -c copy` per Output ([ADR-0005](adr/0005-in-runner-output-fanout.md)): RTMP/RTMPS as FLV, SRT/UDP/file as MPEG-TS; restart with backoff (1 s to 30 s), a stuck Output is detected by a write timeout (10 s), a slow one drops chunks instead of stalling the rest, and a restarted one joins at the next keyframe. Errors shown in logs and the API have URLs, stream keys and query values replaced by `***`.
+- Config: `outputs:` (name, url, optional `format`, optional `encode` override), or `output:` for a single Output named `main`. Outputs with the same effective encode share a rendition; each distinct override is another rendition of the same encoder process (scaled from the canonical picture, one more NVENC session). `GET /outputs` and `ctl outputs` show state, restarts and drops per Output (never the URL).
+- Done: on the homelab four Outputs at once (file 1080p, file 720p as a second rendition, SRT, RTMP) from one run, 2 NVENC sessions; the SRT listener killed and brought back, the Output reconnected after one restart while the others and the encode were untouched; the log held no key; SIGTERM exits in 1.6 s.
+- Fixed on the way: the FIFOs were opened without `O_CLOEXEC`, so a long-lived Output process inherited their write end and kept the encoder from ever seeing EOF (shutdown took 11 s); `Engine.Close` now has a test with a lingering child process.
+- Not here: enabling or disabling an Output at runtime (a config change needs a restart, as decided), HLS as an Output, hardware scaling for the extra renditions (CPU `scale` for now), per-Output audio track.
+
 ## M5 Voting and Credits Skip
 - `internal/voting`: Voting Mode interface; Skip Vote with Skip Chance, Next Vote, Playlist Vote; flags hot-pluggable; clock-driven windows; vote results as Overlay text; Credits Skip command.
 - Done: tests on the fake clock cover windows, chance decay and recovery, tie-break, early close.

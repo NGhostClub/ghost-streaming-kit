@@ -10,13 +10,13 @@ Linear live stream from a personal archive to external platforms. Everyone sees 
 - **ctl** (Go CLI, second binary, same module): admin client of the Control API; no ffmpeg dependency.
 - **Clients** (any language): admin UI, viewer UI, chat bots (Twitch/Telegram/Discord). All talk only to the Control API.
 - **ingest**: probes archive with `ffprobe`, fills the Library, flags odd files (legacy codec/container, HDR, interlaced, VFR).
-- **MediaMTX** (optional): one-encode fan-out relay to several Outputs.
+- Output fan-out is done by the runner itself ([ADR-0005](adr/0005-in-runner-output-fanout.md)); MediaMTX is only a possible destination (the Portal's ingest).
 
 ## Engine port
 `load(item)`, `skip()`, `enqueue(item)`, `setOverlay(state)`, `status()`; events `itemStarted`, `itemEnded`, `error`. Queue and voting logic live above the port. Initial implementation: ffmpeg subprocess. Alternatives (ffplayout) must be swappable.
 
 ## Encoding
-Always re-encode (overlays are burned in): one canonical NVENC profile per Channel, ~1080p30 H.264, ~6 Mbps CBR, keyframe every 2 s, AAC 160k stereo, loudness normalization. The canonical encode is the Channel config `encode` section (resolution, fps, bitrate, GOP/keyframe, NVENC preset, codec H.264, audio bitrate/channels/rate); aspect mismatch is letterboxed (pad, crop optional). Output Profiles set protocol/URL/key and may override `encode`, which adds a separate NVENC encode (counts against the session limit). Changing `encode` needs a runner restart. Odd files play via live decode; an on-demand offline normalization command writes a standard copy to the SSD cache.
+Always re-encode (overlays are burned in): one canonical NVENC profile per Channel, ~1080p30 H.264, ~6 Mbps CBR, keyframe every 2 s, AAC 160k stereo, loudness normalization. The canonical encode is the Channel config `encode` section (resolution, fps, bitrate, GOP/keyframe, NVENC preset, codec H.264, audio bitrate/channels/rate); aspect mismatch is letterboxed (pad, crop optional). Outputs (config `outputs:`) set the URL (the stream key is part of it, kept out of logs and the API) and may override `encode`, which adds a rendition: another NVENC session scaled from the same picture. Outputs with equal encodes share one rendition; fan-out and per-Output reconnection are done by the runner ([ADR-0005](adr/0005-in-runner-output-fanout.md)). Changing `encode` needs a runner restart. Odd files play via live decode; an on-demand offline normalization command writes a standard copy to the SSD cache.
 
 ## Overlays
 Overlay modules output data (text/state/image), rendering is hidden behind an interface. Start with native ffmpeg (drawtext/image); HTML/browser rendering may replace it later. Vote-result images: deferred.

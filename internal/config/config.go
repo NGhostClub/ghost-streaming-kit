@@ -24,6 +24,15 @@ type Encode struct {
 	SampleRate int    `yaml:"sample_rate"`
 }
 
+// Output is one place the stream is sent to. Without its own encode it shares the canonical
+// one; with one it gets its own rendition (one more NVENC session).
+type Output struct {
+	Name   string  `yaml:"name"`
+	URL    string  `yaml:"url"`
+	Format string  `yaml:"format"` // flv or mpegts; by default rtmp(s) is flv and everything else mpegts
+	Encode *Encode `yaml:"encode"` // fields left out keep the canonical value
+}
+
 type API struct {
 	// Socket is the unix socket of the local admin API; default: control.sock in WorkDir.
 	Socket string `yaml:"socket"`
@@ -40,12 +49,23 @@ type Config struct {
 	Library string `yaml:"library"` // Library database written by ingest
 	State   string `yaml:"state"`   // this Channel's state database
 	WorkDir string `yaml:"workdir"` // FIFOs and the overlay file
-	// Output is an MPEG-TS file or an srt:// URL. One Output for now; Output Profiles come later.
+	// Output is the shorthand for a single Output named "main"; use Outputs for several.
 	Output          string        `yaml:"output"`
+	Outputs         []Output      `yaml:"outputs"`
 	Encode          Encode        `yaml:"encode"`
 	Playlist        []string      `yaml:"playlist"` // Library paths, relative to Archive
 	CheckpointEvery time.Duration `yaml:"checkpoint_every"`
 	API             API           `yaml:"api"`
+}
+
+var outputName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
+
+// AllOutputs is the list of Outputs, the single `output` shorthand included.
+func (c Config) AllOutputs() []Output {
+	if len(c.Outputs) > 0 {
+		return c.Outputs
+	}
+	return []Output{{Name: "main", URL: c.Output}}
 }
 
 var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -86,11 +106,31 @@ func (c Config) validate() error {
 	var errs []error
 	for name, v := range map[string]string{
 		"channel": c.Channel, "archive": c.Archive, "library": c.Library,
-		"state": c.State, "workdir": c.WorkDir, "output": c.Output,
+		"state": c.State, "workdir": c.WorkDir,
 	} {
 		if v == "" {
 			errs = append(errs, fmt.Errorf("%s is required", name))
 		}
+	}
+	switch {
+	case c.Output != "" && len(c.Outputs) > 0:
+		errs = append(errs, errors.New("use either output or outputs, not both"))
+	case c.Output == "" && len(c.Outputs) == 0:
+		errs = append(errs, errors.New("output (or outputs) is required"))
+	}
+	seen := map[string]bool{}
+	for i, o := range c.Outputs {
+		switch {
+		case !outputName.MatchString(o.Name):
+			errs = append(errs, fmt.Errorf("outputs[%d]: name %q must be letters, digits, '_' or '-'", i, o.Name))
+		case seen[o.Name]:
+			errs = append(errs, fmt.Errorf("outputs[%d]: name %q is used twice", i, o.Name))
+		case o.URL == "":
+			errs = append(errs, fmt.Errorf("output %q: url is required", o.Name))
+		case o.Format != "" && o.Format != "flv" && o.Format != "mpegts":
+			errs = append(errs, fmt.Errorf("output %q: format must be flv or mpegts", o.Name))
+		}
+		seen[o.Name] = true
 	}
 	if c.API.Listen != "" {
 		host, _, err := net.SplitHostPort(c.API.Listen)

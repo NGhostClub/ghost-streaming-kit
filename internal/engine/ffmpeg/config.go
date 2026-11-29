@@ -35,8 +35,10 @@ func (e Encode) frameBytes() int { return e.Width * e.Height * 3 / 2 } // yuv420
 func (e Encode) audioUnitBytes() int { return e.SampleRate / e.FPS * audioChannels * 2 }
 
 type Config struct {
-	Encode  Encode
-	Output  string // MPEG-TS file path or srt:// URL
+	Encode Encode // the canonical encode: what Items are decoded to, and rendition 0
+	// Extra are further renditions of the same picture (smaller or slower), each one more NVENC
+	// session. Their SampleRate must match Encode and their FPS cannot exceed it.
+	Extra   []Encode
 	WorkDir string // FIFOs and the overlay file live here
 	Font    string
 
@@ -63,8 +65,18 @@ func (c *Config) setDefaults() error {
 	case e.FPS <= 0 || e.SampleRate <= 0 || e.SampleRate%e.FPS != 0:
 		return fmt.Errorf("encode: sample rate %d must be a multiple of fps %d", e.SampleRate, e.FPS)
 	}
-	if c.Output == "" || c.WorkDir == "" {
-		return errors.New("Output and WorkDir are required")
+	if c.WorkDir == "" {
+		return errors.New("WorkDir is required")
+	}
+	for i, x := range c.Extra {
+		switch {
+		case x.Width <= 0 || x.Height <= 0 || x.Width%2 != 0 || x.Height%2 != 0:
+			return fmt.Errorf("rendition %d: bad size %dx%d", i+1, x.Width, x.Height)
+		case x.SampleRate != e.SampleRate:
+			return fmt.Errorf("rendition %d: sample rate must equal the canonical %d", i+1, e.SampleRate)
+		case x.FPS <= 0 || x.FPS > e.FPS:
+			return fmt.Errorf("rendition %d: fps %d must be between 1 and the canonical %d", i+1, x.FPS, e.FPS)
+		}
 	}
 	if len(c.FFmpeg) == 0 {
 		c.FFmpeg = []string{"ffmpeg"}
@@ -119,25 +131,63 @@ func decoderArgs(c *Config, it engine.Item, n int64, audioFD int) []string {
 	}
 }
 
-// encoderArgs reads the two raw FIFOs in real time, draws the overlay text file and encodes.
+// rendition i is written as MPEG-TS to pipe:1 (i = 0) or pipe:(i+2): descriptors 3 and up are
+// the extra files handed to the process.
+func renditionFD(i int) int {
+	if i == 0 {
+		return 1
+	}
+	return i + 2
+}
+
+// encoderArgs reads the two raw FIFOs in real time, draws the overlay text file and encodes
+// each rendition to its own pipe.
 func encoderArgs(c *Config, videoFIFO, audioFIFO, overlay string) []string {
 	e := c.Encode
 	draw := fmt.Sprintf("drawtext=fontfile=%s:textfile=%s:reload=1:expansion=none:x=40:y=40:fontsize=44:"+
 		"fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=12", quoteFilterValue(c.Font), quoteFilterValue(overlay))
-	kbps := strconv.Itoa(e.VideoKbps) + "k"
-	return []string{
+	args := []string{
 		"-hide_banner", "-loglevel", "warning", "-nostats", "-y",
 		// -probesize/-analyzeduration: the encoder must not wait for data to probe raw inputs
 		"-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", fmt.Sprintf("%dx%d", e.Width, e.Height),
 		"-framerate", strconv.Itoa(e.FPS), "-re", "-probesize", "32", "-analyzeduration", "0", "-i", videoFIFO,
 		"-f", "s16le", "-ar", strconv.Itoa(e.SampleRate), "-ac", strconv.Itoa(audioChannels),
 		"-re", "-probesize", "32", "-analyzeduration", "0", "-i", audioFIFO,
-		"-vf", draw,
-		"-c:v", "h264_nvenc", "-preset", e.Preset, "-rc", "cbr", "-b:v", kbps, "-maxrate", kbps,
-		"-bufsize", strconv.Itoa(e.VideoKbps*2) + "k", "-g", strconv.Itoa(e.FPS * 2), "-profile:v", "high",
-		"-c:a", "aac", "-b:a", strconv.Itoa(e.AudioKbps) + "k",
-		"-f", "mpegts", c.Output,
 	}
+	renditions := append([]Encode{e}, c.Extra...)
+	if len(renditions) == 1 {
+		args = append(args, "-vf", draw)
+	} else {
+		// one overlay, then one branch per rendition; the extra ones are scaled down
+		graph := fmt.Sprintf("[0:v]%s,split=%d", draw, len(renditions))
+		for i := range renditions {
+			graph += fmt.Sprintf("[b%d]", i)
+		}
+		for i, r := range renditions {
+			if i == 0 {
+				graph += ";[b0]null[v0]"
+				continue
+			}
+			graph += fmt.Sprintf(";[b%d]scale=%d:%d:flags=bicubic", i, r.Width, r.Height)
+			if r.FPS != e.FPS {
+				graph += fmt.Sprintf(",fps=%d", r.FPS)
+			}
+			graph += fmt.Sprintf("[v%d]", i)
+		}
+		args = append(args, "-filter_complex", graph)
+	}
+	for i, r := range renditions {
+		kbps := strconv.Itoa(r.VideoKbps) + "k"
+		if len(renditions) > 1 {
+			args = append(args, "-map", fmt.Sprintf("[v%d]", i), "-map", "1:a")
+		}
+		args = append(args,
+			"-c:v", "h264_nvenc", "-preset", r.Preset, "-rc", "cbr", "-b:v", kbps, "-maxrate", kbps,
+			"-bufsize", strconv.Itoa(r.VideoKbps*2)+"k", "-g", strconv.Itoa(r.FPS*2), "-profile:v", "high",
+			"-c:a", "aac", "-b:a", strconv.Itoa(r.AudioKbps)+"k",
+			"-f", "mpegts", fmt.Sprintf("pipe:%d", renditionFD(i)))
+	}
+	return args
 }
 
 // quoteFilterValue quotes a value for an ffmpeg filter option: inside single quotes every

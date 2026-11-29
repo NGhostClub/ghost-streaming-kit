@@ -2,6 +2,8 @@ package ffmpeg
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -192,12 +194,33 @@ func TestDecoderArgs(t *testing.T) {
 }
 
 func TestEncoderArgs(t *testing.T) {
-	c := Config{Encode: DefaultEncode(), Output: "srt://127.0.0.1:9000?mode=caller", Font: "/f.ttf"}
+	c := Config{Encode: DefaultEncode(), Font: "/f.ttf"}
 	got := strings.Join(encoderArgs(&c, "/w/v.fifo", "/w/a.fifo", "/w/overlay.txt"), " ")
 	for _, want := range []string{
 		"-probesize 32 -analyzeduration 0 -i /w/v.fifo", "-probesize 32 -analyzeduration 0 -i /w/a.fifo",
-		"textfile='/w/overlay.txt':reload=1:expansion=none", "h264_nvenc", "-rc cbr -b:v 6000k",
-		"-g 60", "-f mpegts srt://127.0.0.1:9000?mode=caller",
+		"-vf drawtext=", "textfile='/w/overlay.txt':reload=1:expansion=none", "h264_nvenc", "-rc cbr -b:v 6000k",
+		"-g 60", "-f mpegts pipe:1",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("args lack %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "filter_complex") || strings.Contains(got, "-map") {
+		t.Errorf("a single rendition needs no filter graph or maps:\n%s", got)
+	}
+}
+
+func TestEncoderArgsWithExtraRenditions(t *testing.T) {
+	low := Encode{Width: 1280, Height: 720, FPS: 30, VideoKbps: 3000, Preset: "p4", AudioKbps: 128, SampleRate: 48000}
+	slow := Encode{Width: 854, Height: 480, FPS: 15, VideoKbps: 1200, Preset: "p4", AudioKbps: 96, SampleRate: 48000}
+	c := Config{Encode: DefaultEncode(), Extra: []Encode{low, slow}, Font: "/f.ttf"}
+	got := strings.Join(encoderArgs(&c, "/w/v.fifo", "/w/a.fifo", "/w/o.txt"), " ")
+	for _, want := range []string{
+		"-filter_complex [0:v]drawtext=", "split=3[b0][b1][b2]",
+		";[b0]null[v0]", ";[b1]scale=1280:720:flags=bicubic[v1]", ";[b2]scale=854:480:flags=bicubic,fps=15[v2]",
+		"-map [v0] -map 1:a", "-map [v1] -map 1:a", "-map [v2] -map 1:a",
+		"-b:v 6000k", "-b:v 3000k", "-b:v 1200k", "-b:a 128k", "-g 30",
+		"-f mpegts pipe:1", "-f mpegts pipe:3", "-f mpegts pipe:4",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("args lack %q:\n%s", want, got)
@@ -205,10 +228,40 @@ func TestEncoderArgs(t *testing.T) {
 	}
 }
 
+func TestStreamsMatchRenditions(t *testing.T) {
+	dir := t.TempDir()
+	extra := Encode{Width: 8, Height: 8, FPS: 15, VideoKbps: 50, Preset: "p4", AudioKbps: 32, SampleRate: helperRate}
+	eng, err := New(Config{
+		Encode: Encode{Width: helperW, Height: helperH, FPS: helperFPS, VideoKbps: 100, Preset: "p4", AudioKbps: 64, SampleRate: helperRate},
+		Extra:  []Encode{extra}, WorkDir: dir,
+		FFmpeg: []string{os.Args[0], "-test.run=TestHelperProcess", "--"}, Env: []string{"GO_WANT_HELPER=1", "HELPER_STALL=1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(eng.Streams()); n != 2 {
+		t.Fatalf("streams = %d, want one per rendition (2)", n)
+	}
+	eng.Close()
+}
+
 func TestConfigRejectsBadEncode(t *testing.T) {
 	bad := Encode{Width: 1920, Height: 1080, FPS: 29, SampleRate: 48000}
-	if _, err := New(Config{Encode: bad, Output: "o", WorkDir: "w"}); err == nil {
+	if _, err := New(Config{Encode: bad, WorkDir: "w"}); err == nil {
 		t.Fatal("want an error when the sample rate is not a multiple of fps")
+	}
+	ok := DefaultEncode()
+	for name, x := range map[string]Encode{
+		"odd size":          {Width: 1279, Height: 720, FPS: 30, SampleRate: 48000},
+		"other sample rate": {Width: 1280, Height: 720, FPS: 30, SampleRate: 44100},
+		"faster than main":  {Width: 1280, Height: 720, FPS: 60, SampleRate: 48000},
+	} {
+		if _, err := New(Config{Encode: ok, Extra: []Encode{x}, WorkDir: "w"}); err == nil {
+			t.Errorf("%s: want an error for the extra rendition", name)
+		}
 	}
 }
 
@@ -227,5 +280,23 @@ func TestCloseReturnsEvenIfTheEncoderStoppedReading(t *testing.T) {
 		}
 	case <-time.After(8 * time.Second):
 		t.Fatal("Close hung on a writer blocked in a FIFO")
+	}
+}
+
+func TestCloseIsNotHeldUpByOtherChildProcesses(t *testing.T) {
+	r := newRig(t)
+	r.eng.Load(context.Background(), item("a"))
+	r.expect("started", "a")
+	// an Output's ffmpeg is started after the engine and lives on; it must not inherit the FIFOs
+	child := exec.Command("sleep", "30")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { child.Process.Kill(); child.Wait() }()
+
+	start := time.Now()
+	r.finish() // reads the encoder's stats, which it writes only after it saw EOF on both FIFOs
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("Close took %v: the encoder waited for a process that kept a FIFO open", took)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/NGhostClub/ghost-streaming-kit/internal/engine"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/engine/fake"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/library"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/outputs"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/runner"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/store"
 )
@@ -323,6 +324,38 @@ func TestNamedPlaylistsOverHTTP(t *testing.T) {
 		if code, out := call(t, r.local, tc.method, tc.path, "", tc.body); code != tc.want {
 			t.Errorf("%s %s = %d %v, want %d", tc.method, tc.path, code, out, tc.want)
 		}
+	}
+}
+
+type fakeOutputs struct{}
+
+func (fakeOutputs) Status() []outputs.Status {
+	return []outputs.Status{
+		{Name: "twitch", State: outputs.Running},
+		{Name: "low", Rendition: 1, State: outputs.Backoff, Restarts: 3, Dropped: 40, LastError: "Connection refused"},
+	}
+}
+
+func TestOutputsStatus(t *testing.T) {
+	r := newRig(t, nil)
+	// the rig has no Outputs: an empty list, not an error
+	if code, out := call(t, r.local, "GET", "/outputs", "", nil); code != http.StatusOK || len(out["outputs"].([]any)) != 0 {
+		t.Fatalf("no outputs = %d %v", code, out)
+	}
+	srv := api.New(api.Options{Outputs: fakeOutputs{}})
+	ts := httptest.NewServer(srv.Handler(api.LocalSocket()))
+	defer ts.Close()
+	code, out := call(t, ts, "GET", "/outputs", "", nil)
+	list := out["outputs"].([]any)
+	if code != http.StatusOK || len(list) != 2 {
+		t.Fatalf("outputs = %d %v", code, out)
+	}
+	low := list[1].(map[string]any)
+	if low["name"] != "low" || low["state"] != "backoff" || low["restarts"].(float64) != 3 || low["last_error"] != "Connection refused" {
+		t.Fatalf("low = %v", low)
+	}
+	if _, leaked := list[0].(map[string]any)["url"]; leaked {
+		t.Fatal("the API must never expose an Output's URL: it carries the stream key")
 	}
 }
 

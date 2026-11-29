@@ -6,6 +6,6 @@
 - ffmpeg/ffprobe built with `h264_nvenc` and CUDA filters.
 - CPU/RAM: Ryzen 5800X, 64 GB, ample for live decode of odd/legacy files.
 - Storage: archive on HDD (sequential read of a few MB/s is enough, read-only mount); SSD for cache (prefetch/normalized files), SQLite files and Channel state. Archive path is config-only so a NAS can replace the HDD later.
-- Network: stable uplink for the canonical bitrate times number of Outputs without MediaMTX fan-out; MediaMTX helps when sending to several platforms.
+- Network: stable uplink for the sum of the Outputs' bitrates (each Output sends its own copy; fan-out is done by the runner, see ADR-0005).
 - Ports: Control API on unix socket / 127.0.0.1 by default; no inbound exposure needed for bots (they connect out).
 - Config: one YAML per Channel; secrets via env or separate file.
