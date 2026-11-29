@@ -36,7 +36,7 @@ type Config struct {
 	CheckpointEvery time.Duration // default 5 s
 	// Overlay, when set, renders the text drawn over the stream from the current Status; the
 	// engine is told whenever it changes and at least every OverlayEvery (default 1 s).
-	Overlay      func(Status) string
+	Overlay      func(Status) engine.Overlay
 	OverlayEvery time.Duration
 	// Voting, when set, switches the votes on (each kind still has its own flag).
 	Voting *VotingConfig
@@ -113,7 +113,7 @@ type Channel struct {
 	next     *pending
 	resuming *engine.Item // Item resumed at an offset; played from its start if that fails
 	subs     map[chan Event]struct{}
-	overlay  string // text last sent to the engine
+	overlay  engine.Overlay // what was last sent to the engine
 
 	skip                    *voting.SkipVote
 	nextVote                *voting.NextVote
@@ -578,15 +578,15 @@ func (c *Channel) updateOverlay(ctx context.Context) {
 	if c.cfg.Overlay == nil {
 		return
 	}
-	text := c.cfg.Overlay(c.view())
-	if text == c.overlay {
+	o := c.cfg.Overlay(c.view())
+	if o == c.overlay {
 		return
 	}
-	if err := c.eng.SetOverlay(ctx, engine.Overlay{Text: text}); err != nil {
+	if err := c.eng.SetOverlay(ctx, o); err != nil {
 		c.st.LastError = err
 		return
 	}
-	c.overlay = text
+	c.overlay = o
 }
 
 // Subscribe returns a channel of Events until cancel is called or the Channel stops (then the

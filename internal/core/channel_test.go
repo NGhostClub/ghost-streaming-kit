@@ -505,11 +505,11 @@ func TestOverlayFollowsStatusAndOnlyChangesWhenTheTextDoes(t *testing.T) {
 	clk := clock.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	ch := core.New(core.Config{
 		Playlist: []engine.Item{item("a")},
-		Overlay: func(s core.Status) string {
+		Overlay: func(s core.Status) engine.Overlay {
 			if s.Current == nil {
-				return "slate"
+				return engine.Overlay{Text: "slate"}
 			}
-			return s.Current.Title + " @" + s.Position.String()
+			return engine.Overlay{Text: s.Current.Title + " @" + s.Position.String(), Bottom: string(s.State)}
 		},
 	}, eng, clk)
 	done := make(chan error, 1)
@@ -523,7 +523,7 @@ func TestOverlayFollowsStatusAndOnlyChangesWhenTheTextDoes(t *testing.T) {
 
 	eng.SetStatus(engine.Status{Position: 7 * time.Second})
 	clk.Advance(time.Second) // the next overlay tick picks the position up
-	waitFor(t, func() bool { return eng.Overlay() == "a @7s" })
+	waitFor(t, func() bool { return eng.Overlay() == "a @7s" && eng.OverlayBottom() == "playing" })
 }
 
 func withCredits(id string) engine.Item {

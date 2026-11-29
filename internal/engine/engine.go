@@ -29,9 +29,11 @@ type Item struct {
 	Credits []Segment
 }
 
-// Overlay is the data the engine renders over the stream.
+// Overlay is the data the engine renders over the stream: a line in the top left corner (what is
+// playing) and one in the bottom left corner (votes and results). An empty line shows nothing.
 type Overlay struct {
-	Text string
+	Text   string
+	Bottom string
 }
 
 type Status struct {

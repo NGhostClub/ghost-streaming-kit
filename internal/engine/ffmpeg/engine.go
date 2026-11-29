@@ -57,6 +57,7 @@ type Engine struct {
 	decs  map[*decoder]struct{}
 
 	overlayPath string
+	bottomPath  string
 	streams     []io.Reader // MPEG-TS of each rendition, read by the Output fan-out
 	vout, aout  *os.File
 	enc         *exec.Cmd
@@ -102,6 +103,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.ctx, e.cancel = context.WithCancel(ctx)
 	vf, af := filepath.Join(e.cfg.WorkDir, "video.fifo"), filepath.Join(e.cfg.WorkDir, "audio.fifo")
 	e.overlayPath = filepath.Join(e.cfg.WorkDir, "overlay.txt")
+	e.bottomPath = filepath.Join(e.cfg.WorkDir, "overlay-bottom.txt")
 	if err := os.MkdirAll(e.cfg.WorkDir, 0o755); err != nil {
 		return err
 	}
@@ -111,11 +113,11 @@ func (e *Engine) Start(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := e.writeOverlay(""); err != nil {
+	if err := e.writeOverlay(engine.Overlay{}); err != nil {
 		return err
 	}
 
-	args := append(append([]string{}, e.cfg.FFmpeg[1:]...), encoderArgs(&e.cfg, vf, af, e.overlayPath)...)
+	args := append(append([]string{}, e.cfg.FFmpeg[1:]...), encoderArgs(&e.cfg, vf, af, e.overlayPath, e.bottomPath)...)
 	e.enc = exec.Command(e.cfg.FFmpeg[0], args...)
 	e.enc.Env = append(os.Environ(), e.cfg.Env...)
 	e.enc.Stderr = os.Stderr
@@ -260,15 +262,20 @@ func (e *Engine) Skip(context.Context) error {
 	return nil
 }
 
-func (e *Engine) SetOverlay(_ context.Context, o engine.Overlay) error { return e.writeOverlay(o.Text) }
+func (e *Engine) SetOverlay(_ context.Context, o engine.Overlay) error { return e.writeOverlay(o) }
 
-// writeOverlay replaces the text file atomically so drawtext never reads a partial file.
-func (e *Engine) writeOverlay(text string) error {
-	tmp := e.overlayPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(text), 0o644); err != nil {
-		return err
+// writeOverlay replaces the text files atomically so drawtext never reads a partial file.
+func (e *Engine) writeOverlay(o engine.Overlay) error {
+	for _, f := range []struct{ path, text string }{{e.overlayPath, o.Text}, {e.bottomPath, o.Bottom}} {
+		tmp := f.path + ".tmp"
+		if err := os.WriteFile(tmp, []byte(f.text), 0o644); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, f.path); err != nil {
+			return err
+		}
 	}
-	return os.Rename(tmp, e.overlayPath)
+	return nil
 }
 
 func (e *Engine) Status() engine.Status {

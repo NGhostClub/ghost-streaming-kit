@@ -1,5 +1,5 @@
-// Package overlay renders the text drawn over the stream. One line only: the engine's text
-// renderer shows a line break as a missing-glyph box.
+// Package overlay renders the text drawn over the stream, as two single lines: the engine's text
+// renderer shows a line break as a missing-glyph box, so each line has its own text file.
 package overlay
 
 import (
@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/NGhostClub/ghost-streaming-kit/internal/core"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/engine"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/voting"
 )
 
@@ -20,12 +21,16 @@ const (
 	minTitle = 22
 )
 
-// NowPlaying shows the current Item with its position and length, and the one after it, then
-// whatever is being voted on. It is empty while the Slate is up and nothing is going on.
-func NowPlaying(s core.Status) string {
-	extra := strings.Join(votes(s.Votes), "  |  ")
+// NowPlaying makes the two overlay lines. The top one is what is playing: title, position and
+// length, and the Item after it. The bottom one is what viewers can vote on right now or the
+// result of a vote that just ended. A line that has nothing to say is empty.
+func NowPlaying(s core.Status) engine.Overlay {
+	return engine.Overlay{Text: top(s), Bottom: cut(strings.Join(votes(s.Votes), "  |  "))}
+}
+
+func top(s core.Status) string {
 	if s.Current == nil {
-		return fit(nil, extra)
+		return ""
 	}
 	timing := clock(s.Position) + " / " + clock(s.Current.Duration)
 	next := ""
@@ -34,30 +39,23 @@ func NowPlaying(s core.Status) string {
 	}
 	// what does not fit goes in this order: the next title, then the length of the playing title
 	for _, title := range []int{maxTitle, 36, minTitle} {
-		parts := []string{clipTo(s.Current.Title, title), timing}
-		if next != "" {
-			parts = append(parts, next)
-		}
-		if line := fit(parts, extra); len([]rune(line)) <= maxLine && !strings.HasSuffix(line, "…") {
-			return line
-		}
-		if next != "" { // try again without the next title before shortening the playing one
-			if line := fit([]string{clipTo(s.Current.Title, title), timing}, extra); len([]rune(line)) <= maxLine && !strings.HasSuffix(line, "…") {
+		for _, withNext := range []bool{true, false} {
+			parts := []string{clipTo(s.Current.Title, title), timing}
+			if withNext && next != "" {
+				parts = append(parts, next)
+			}
+			if line := strings.Join(parts, "  |  "); len([]rune(line)) <= maxLine {
 				return line
 			}
 		}
 	}
-	return fit([]string{clipTo(s.Current.Title, minTitle), timing}, extra)
+	return cut(strings.Join([]string{clipTo(s.Current.Title, minTitle), timing}, "  |  "))
 }
 
-// fit joins the parts and the votes text and cuts the result to maxLine.
-func fit(parts []string, extra string) string {
-	if extra != "" {
-		parts = append(parts, extra)
-	}
-	line := strings.Join(parts, "  |  ")
+// cut shortens a line to maxLine characters.
+func cut(line string) string {
 	if r := []rune(line); len(r) > maxLine {
-		line = string(r[:maxLine-1]) + "…"
+		return string(r[:maxLine-1]) + "…"
 	}
 	return line
 }

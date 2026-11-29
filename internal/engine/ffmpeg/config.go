@@ -142,10 +142,16 @@ func renditionFD(i int) int {
 
 // encoderArgs reads the two raw FIFOs in real time, draws the overlay text file and encodes
 // each rendition to its own pipe.
-func encoderArgs(c *Config, videoFIFO, audioFIFO, overlay string) []string {
+func encoderArgs(c *Config, videoFIFO, audioFIFO, overlay, overlayBottom string) []string {
 	e := c.Encode
-	draw := fmt.Sprintf("drawtext=fontfile=%s:textfile=%s:reload=1:expansion=none:x=40:y=40:fontsize=%d:"+
-		"fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=12", quoteFilterValue(c.Font), quoteFilterValue(overlay), max(16, e.Width/50))
+	// two lines, each in its own corner close to the edge; the font and the margin follow the width
+	size, margin := max(16, e.Width/50), max(6, e.Width/128)
+	line := func(file, y string) string {
+		return fmt.Sprintf("drawtext=fontfile=%s:textfile=%s:reload=1:expansion=none:x=%d:y=%s:fontsize=%d:"+
+			"fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=%d",
+			quoteFilterValue(c.Font), quoteFilterValue(file), margin, y, size, max(4, size/3))
+	}
+	draw := line(overlay, strconv.Itoa(margin)) + "," + line(overlayBottom, fmt.Sprintf("h-th-%d", margin))
 	args := []string{
 		"-hide_banner", "-loglevel", "warning", "-nostats", "-y",
 		// -probesize/-analyzeduration: the encoder must not wait for data to probe raw inputs

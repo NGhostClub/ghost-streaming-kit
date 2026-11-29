@@ -195,10 +195,11 @@ func TestDecoderArgs(t *testing.T) {
 
 func TestEncoderArgs(t *testing.T) {
 	c := Config{Encode: DefaultEncode(), Font: "/f.ttf"}
-	got := strings.Join(encoderArgs(&c, "/w/v.fifo", "/w/a.fifo", "/w/overlay.txt"), " ")
+	got := strings.Join(encoderArgs(&c, "/w/v.fifo", "/w/a.fifo", "/w/overlay.txt", "/w/bottom.txt"), " ")
 	for _, want := range []string{
 		"-probesize 32 -analyzeduration 0 -i /w/v.fifo", "-probesize 32 -analyzeduration 0 -i /w/a.fifo",
-		"-vf drawtext=", "textfile='/w/overlay.txt':reload=1:expansion=none", "fontsize=38:", "h264_nvenc", "-rc cbr -b:v 6000k",
+		"-vf drawtext=", "textfile='/w/overlay.txt':reload=1:expansion=none:x=15:y=15:fontsize=38:",
+		"textfile='/w/bottom.txt':reload=1:expansion=none:x=15:y=h-th-15:fontsize=38:", "h264_nvenc", "-rc cbr -b:v 6000k",
 		"-g 60", "-f mpegts pipe:1",
 	} {
 		if !strings.Contains(got, want) {
@@ -214,7 +215,7 @@ func TestEncoderArgsWithExtraRenditions(t *testing.T) {
 	low := Encode{Width: 1280, Height: 720, FPS: 30, VideoKbps: 3000, Preset: "p4", AudioKbps: 128, SampleRate: 48000}
 	slow := Encode{Width: 854, Height: 480, FPS: 15, VideoKbps: 1200, Preset: "p4", AudioKbps: 96, SampleRate: 48000}
 	c := Config{Encode: DefaultEncode(), Extra: []Encode{low, slow}, Font: "/f.ttf"}
-	got := strings.Join(encoderArgs(&c, "/w/v.fifo", "/w/a.fifo", "/w/o.txt"), " ")
+	got := strings.Join(encoderArgs(&c, "/w/v.fifo", "/w/a.fifo", "/w/o.txt", "/w/b.txt"), " ")
 	for _, want := range []string{
 		"-filter_complex [0:v]drawtext=", "split=3[b0][b1][b2]",
 		";[b0]null[v0]", ";[b1]scale=1280:720:flags=bicubic[v1]", ";[b2]scale=854:480:flags=bicubic,fps=15[v2]",
@@ -230,11 +231,11 @@ func TestEncoderArgsWithExtraRenditions(t *testing.T) {
 
 func TestOverlayFontScalesWithTheFrameWidth(t *testing.T) {
 	c := Config{Encode: Encode{Width: 1280, Height: 720, FPS: 30, VideoKbps: 3500, Preset: "p4", AudioKbps: 128, SampleRate: 48000}, Font: "/f.ttf"}
-	if got := strings.Join(encoderArgs(&c, "/v", "/a", "/o"), " "); !strings.Contains(got, "fontsize=25:") {
+	if got := strings.Join(encoderArgs(&c, "/v", "/a", "/o", "/b"), " "); !strings.Contains(got, "fontsize=25:") {
 		t.Errorf("720p: want fontsize=25 (width/50):\n%s", got)
 	}
 	c.Encode.Width = 320
-	if got := strings.Join(encoderArgs(&c, "/v", "/a", "/o"), " "); !strings.Contains(got, "fontsize=16:") {
+	if got := strings.Join(encoderArgs(&c, "/v", "/a", "/o", "/b"), " "); !strings.Contains(got, "fontsize=16:") {
 		t.Errorf("tiny frame: want the minimum fontsize 16:\n%s", got)
 	}
 }
