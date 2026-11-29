@@ -30,7 +30,7 @@ const usage = `usage: ctl [-socket PATH | -url URL -token TOKEN] <command>
   queue add <item>            queue a Library path or id
   playlist                    show the active playlist
   playlist set <item>...      replace the active playlist ("-" reads one item per line from stdin)
-  library [-q TEXT] [-flag legacy|hdr|interlaced|vfr] [-limit N] [-offset N]   browse the Library
+  library [-q TEXT] [-flag legacy|hdr|interlaced|vfr] [-limit N] [-offset N] [-paths]   browse the Library (-paths: only the paths, all matches, for piping into: playlists set NAME -)
   library show <item>         everything known about an item
   playlists                   list the named playlists (* marks the active one)
   playlists show <name>
@@ -293,8 +293,12 @@ func (c *client) library(args []string) error {
 	fl := fs.String("flag", "", "")
 	limit := fs.Int("limit", 0, "")
 	offset := fs.Int("offset", 0, "")
+	paths := fs.Bool("paths", false, "")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
-		return fmt.Errorf("usage: ctl library [-q TEXT] [-flag NAME] [-limit N] [-offset N] | ctl library show <item>")
+		return fmt.Errorf("usage: ctl library [-q TEXT] [-flag NAME] [-limit N] [-offset N] [-paths] | ctl library show <item>")
+	}
+	if *paths && *limit == 0 {
+		*limit = 100000 // every match: the list is meant to feed a playlist
 	}
 	v := neturl.Values{}
 	v.Set("q", *q)
@@ -319,6 +323,12 @@ func (c *client) library(args []string) error {
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return err
+	}
+	if *paths {
+		for _, it := range out.Items {
+			fmt.Fprintln(c.out, it.Path)
+		}
+		return nil
 	}
 	for _, it := range out.Items {
 		line := fmt.Sprintf("%8s  %s", clock(it.DurationSec), it.Path)

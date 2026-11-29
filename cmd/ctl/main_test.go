@@ -241,3 +241,22 @@ func TestSettingsSetEditsTypedFieldsAndSendsTheWholeDocument(t *testing.T) {
 		}
 	}
 }
+
+func TestLibraryPathsPrintsOnlyPathsOfEveryMatch(t *testing.T) {
+	var q string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q = r.URL.RawQuery
+		io.WriteString(w, `{"items":[{"path":"Shows/A/S01E01.m4v","duration_sec":1300,"flags":[]},{"path":"Shows/A/S01E02.m4v","duration_sec":1300,"flags":["legacy"]}],"total":2}`)
+	}))
+	defer srv.Close()
+	var so, se bytes.Buffer
+	if rc := run([]string{"-url", srv.URL, "library", "-q", "Season 01", "-paths"}, strings.NewReader(""), &so, &se); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, se.String())
+	}
+	if so.String() != "Shows/A/S01E01.m4v\nShows/A/S01E02.m4v\n" {
+		t.Fatalf("output = %q, want one path per line and nothing else", so.String())
+	}
+	if !strings.Contains(q, "limit=100000") {
+		t.Fatalf("query %q: -paths must ask for every match, not the first 50", q)
+	}
+}
