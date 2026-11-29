@@ -1,0 +1,10 @@
+all:
+  children:
+    homelab:
+      hosts:
+        nghost-homelab:
+          # DHCP address; reserve it on the router or update here
+          ansible_host: 192.168.88.192
+          ansible_user: nghost
+          ansible_ssh_private_key_file: ~/.ssh/homelab
+          ansible_ssh_common_args: -o IdentitiesOnly=yes

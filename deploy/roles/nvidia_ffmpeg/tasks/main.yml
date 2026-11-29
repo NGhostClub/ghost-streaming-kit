@@ -1,0 +1,78 @@
+- name: Install NVIDIA driver and ffmpeg
+  become: true
+  ansible.builtin.apt:
+    name:
+      - nvidia-driver-595-open
+      # Canonical-signed prebuilt modules: load under Secure Boot without MOK enrollment
+      # (the DKMS-built ones are signed with a local key that is not enrolled)
+      - linux-modules-nvidia-595-open-generic
+      - ffmpeg
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+# depmod prefers updates/dkms (locally signed, rejected under Secure Boot) over the
+# Canonical-signed modules in kernel/nvidia-595-open, so pin the signed ones.
+- name: Prefer the Canonical-signed NVIDIA modules over the DKMS build
+  become: true
+  ansible.builtin.copy:
+    dest: /etc/depmod.d/nvidia-signed.conf
+    content: |
+      override nvidia * kernel/nvidia-595-open
+      override nvidia-modeset * kernel/nvidia-595-open
+      override nvidia-drm * kernel/nvidia-595-open
+      override nvidia-uvm * kernel/nvidia-595-open
+      override nvidia-peermem * kernel/nvidia-595-open
+    mode: "0644"
+  register: depmod_override
+
+- name: Rebuild module dependencies
+  become: true
+  ansible.builtin.command: depmod -a
+  when: depmod_override.changed and not ansible_check_mode
+
+- name: Try to load the driver without a reboot
+  become: true
+  ansible.builtin.command: modprobe nvidia
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Check that the driver is loaded
+  ansible.builtin.command: nvidia-smi -L
+  register: nvidia_smi
+  # right after modprobe the GPU can still report "No devices found"
+  until: nvidia_smi.rc == 0 and 'No devices' not in nvidia_smi.stdout
+  retries: 5
+  delay: 2
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Stop for a reboot when the driver is not active yet
+  ansible.builtin.fail:
+    msg: >-
+      NVIDIA driver is not active yet. Reboot the host (ssh nghost-homelab 'sudo reboot'),
+      wait for it to come back and run the playbook again.
+  when: nvidia_smi.rc != 0 and not ansible_check_mode
+
+- name: Check that ffmpeg has the NVENC encoder
+  ansible.builtin.shell: ffmpeg -hide_banner -encoders 2>/dev/null | grep -c h264_nvenc
+  register: ffmpeg_nvenc
+  changed_when: false
+  failed_when: ffmpeg_nvenc.stdout | int == 0
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Encode a 2 s test clip with h264_nvenc
+  ansible.builtin.command: >-
+    ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=1920x1080:rate=30
+    -t 2 -c:v h264_nvenc -f null -
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Report
+  ansible.builtin.debug:
+    msg: "{{ nvidia_smi.stdout_lines | default([]) }}"
+  when: not ansible_check_mode

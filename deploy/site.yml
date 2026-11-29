@@ -1,0 +1,5 @@
+# Stage 1: what the ffmpeg pipeline spike needs (NVIDIA driver + ffmpeg).
+# Run: ansible-playbook site.yml -K   (dry run: add --check)
+- hosts: homelab
+  roles:
+    - nvidia_ffmpeg

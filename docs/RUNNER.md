@@ -41,3 +41,18 @@ On SIGTERM: stop accepting Commands, write a checkpoint, stop the decoder, ask t
 
 ## Runtime changes
 Without restart (through the Control API, persisted in Channel state): voting flags, Skip Chance parameters, roles/permissions. Restart required: Output Profiles, `encode`, paths, tokens.
+
+## Spike findings (ADR-0004 validated)
+Throwaway Python code in `spike/` on the target host (Ubuntu 26.04, RTX 3070 Ti, ffmpeg 8.0.1): 4 clips (1080p30 h264, 4:3 mpeg4/mp3 avi, 1080p24 mkv with 2 audio tracks and a forced subtitle) through decoder-per-item -> raw pipes -> one NVENC encoder, 80 s.
+- Works: continuous output timestamps over every item boundary (2401 frames, no gaps or overlaps), encoder at 1.00x, SRT push through all boundaries without reconnect, live `drawtext` reload, letterbox of 4:3, audio track selection by index, forced subtitle burn-in, `loudnorm`, skip with a 0.2 s cold start of the next decoder.
+- Cost at 1080p30 / 6 Mbps CBR: encoder about 9 % of one core (peak 24 %, 500 MB RSS), decoder about 11 % (peak 71 % while starting), NVENC engine about 6 % (peak 9 %), GPU 3D 0 %. About 90 MB/s raw through the pipe is not a problem.
+
+Constraints found, to carry into the Go implementation:
+- Encoder inputs: open the FIFOs `O_RDWR` (a write-only open blocks until the reader opens it, and the encoder probes input 0 before opening input 1), and pass `-probesize 32 -analyzeduration 0` for both raw inputs.
+- A starved input stalls the encoder, so decoder output must be buffered (about 3 s per stream) between the decoder and the FIFO. One decoder interleaves audio and video; with a full video pipe the audio packets behind it never arrive.
+- Two writers (video, audio) feeding the FIFOs must not wait on each other: a barrier deadlocked after a skip, and a single merged writer stalled at start. Each writer pads its own stream to the item's target duration (the item duration, or the cut time on a skip) with black frames or silence.
+- Feed audio in video-frame-sized units (1600 samples at 30 fps) so the two streams stay in step.
+- `drawtext` with a text file needs `expansion=none`, otherwise a `%` in the text fails the filter graph. Newlines render as a missing-glyph box; use one line per file or check the font.
+- Decoder audio came out 60–90 ms short per item (padded with silence); cause not investigated.
+- Skip: next decoder cold-starts in about 0.2 s while the encoder is starved; this is the gap the Slate/black filler must cover.
+- Not tested: forced-sub `-ss` offset, HDR, interlaced, long runs, mid-item crash resume, MediaMTX/HLS.

@@ -1,0 +1,6 @@
+[
+  {"file": "media/a.mp4", "name": "A 1080p30", "audio": 0},
+  {"file": "media/b.avi", "name": "B 4:3 legacy", "audio": 0},
+  {"file": "media/c.mkv", "name": "C 24p 2xaudio+forced sub", "audio": 1, "sub": true},
+  {"file": "media/a.mp4", "name": "A again", "audio": 0}
+]
