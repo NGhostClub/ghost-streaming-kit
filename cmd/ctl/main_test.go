@@ -56,6 +56,12 @@ func TestCommandsMapToRequests(t *testing.T) {
 		{[]string{"playlist", "set", "a.mkv", "b.mkv"}, "", "PUT", "/playlist", `{"items":["a.mkv","b.mkv"]}`},
 		{[]string{"playlist", "set", "-"}, "a.mkv\n\n b.mkv \n", "PUT", "/playlist", `{"items":["a.mkv","b.mkv"]}`},
 		{[]string{"credits", "start"}, "", "POST", "/credits", `{"kind":"start"}`},
+		{[]string{"credits", "skip"}, "", "POST", "/credits/skip", ""},
+		{[]string{"vote", "skip", "for", "twitch", "u1"}, "", "POST", "/votes/skip", `{"choice":"for","platform":"twitch","user":"u1"}`},
+		{[]string{"vote", "next", "2", "discord", "u2"}, "", "POST", "/votes/next", `{"candidate":"2","platform":"discord","user":"u2"}`},
+		{[]string{"vote", "playlist", "anime", "twitch", "u3"}, "", "POST", "/votes/playlist", `{"candidate":"anime","platform":"twitch","user":"u3"}`},
+		{[]string{"vote", "playlist", "open", "-d", "2h", "horror", "anime"}, "", "POST", "/votes/playlist/open", `{"duration":"2h","playlists":["horror","anime"]}`},
+		{[]string{"vote", "playlist", "close"}, "", "POST", "/votes/playlist/close", ""},
 		{[]string{"library", "show", "films/a b.mkv"}, "", "GET", "/library/item", ""},
 		{[]string{"playlists", "set", "night", "a.mkv", "b.mkv"}, "", "PUT", "/playlists/night", `{"items":["a.mkv","b.mkv"]}`},
 		{[]string{"playlists", "set", "Friday night", "-"}, "a.mkv\nb.mkv\n", "PUT", "/playlists/Friday night", `{"items":["a.mkv","b.mkv"]}`},
@@ -175,6 +181,60 @@ func TestOutputsTable(t *testing.T) {
 	for _, want := range []string{"twitch           running  rendition 0  restarts 0  dropped 0", "low              backoff  rendition 1  restarts 3  dropped 40", "last error: Connection refused"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestVotesAreReadable(t *testing.T) {
+	_, out, _, rc := ctlRun(t, 200, `{"skip":{"enabled":true,"open":true,"for":2,"against":1,"min_votes":3,"chance":0.64},
+		"next":{"open":true,"candidates":[{"n":1,"title":"Alien","votes":4},{"n":2,"title":"Heat","votes":1}]},
+		"playlist":{"open":false,"candidates":[]},"notice":"skip passed"}`, "", "votes")
+	if rc != 0 {
+		t.Fatalf("rc=%d", rc)
+	}
+	for _, want := range []string{"skip vote:     open, 2/3 for, 1 against, chance 64%", "next vote:     open", "  1  Alien", "playlist vote: closed", "notice:        skip passed"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestSettingsSetEditsTypedFieldsAndSendsTheWholeDocument(t *testing.T) {
+	var put string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" {
+			b, _ := io.ReadAll(r.Body)
+			put = string(b)
+		}
+		io.WriteString(w, `{"skip":{"enabled":false,"window":"10m0s","min_votes":3,"ratio":0.6},"next":{"enabled":false,"candidates":5}}`)
+	}))
+	defer srv.Close()
+	var so, se bytes.Buffer
+	rc := run([]string{"-url", srv.URL, "settings", "set", "skip.enabled=true", "skip.window=5m", "skip.min_votes=4", "next.candidates=7"}, strings.NewReader(""), &so, &se)
+	if rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, se.String())
+	}
+	var got struct {
+		Skip struct {
+			Enabled  bool
+			Window   string
+			MinVotes float64 `json:"min_votes"`
+			Ratio    float64
+		}
+		Next struct{ Candidates float64 }
+	}
+	if err := json.Unmarshal([]byte(put), &got); err != nil {
+		t.Fatalf("put body %q: %v", put, err)
+	}
+	if !got.Skip.Enabled || got.Skip.Window != "5m" || got.Skip.MinVotes != 4 || got.Skip.Ratio != 0.6 || got.Next.Candidates != 7 {
+		t.Fatalf("put = %s", put)
+	}
+
+	for _, bad := range []string{"skip.nope=1", "nope=1", "skip.enabled=maybe", "skip.min_votes=many", "skip=1", "novalue"} {
+		so.Reset()
+		se.Reset()
+		if rc := run([]string{"-url", srv.URL, "settings", "set", bad}, strings.NewReader(""), &so, &se); rc != 1 {
+			t.Errorf("%q: rc=%d, want 1 (stderr %q)", bad, rc, se.String())
 		}
 	}
 }

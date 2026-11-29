@@ -91,7 +91,7 @@ Per-Channel probability that a passed Skip Vote actually skips the Item; drops w
 _Avoid_: Skip luck, skip quota
 
 **Playlist Vote**:
-Vote choosing which Playlist (or Playlist of Playlists entry) plays next.
+Vote, started by an Admin or Moderator, choosing which Playlist is played next; it may run for hours.
 _Avoid_: Global vote
 
 **Next Vote**:

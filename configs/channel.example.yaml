@@ -28,3 +28,16 @@ api:
     skip: [admin, moderator]
 playlist:                        # seeds the playlist `main` of a NEW Channel; afterwards ctl owns playlists
   - films/example.mkv
+voting:                          # starting values; ctl settings changes them at runtime and the state database keeps the change
+  skip:
+    enabled: false               # while on, a skip vote is open for `window` at the start of every item
+    window: 10m
+    min_votes: 3                 # "for" votes needed ...
+    ratio: 0.6                   # ... and this share of all votes cast
+    decay: 0.8                   # skip chance multiplier per passed vote
+    floor: 0.1
+    recovery: 0.1                # added back by an item that plays out without a passed vote
+  next:
+    enabled: false
+    candidates: 5
+    close_before: 30s            # before the end of the item (or where the closing credits start)

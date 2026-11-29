@@ -30,6 +30,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := st.initViewers(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return st, nil
 }
 

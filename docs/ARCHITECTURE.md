@@ -49,10 +49,10 @@ Voting Mode interface (open, accept vote, tally). Each kind enabled by a flag pe
 - Skip Vote: for/against, only in a time-limited window at the start of each Item (at most one per Item); admin/moderator skip without voting.
   - Skip Chance (per Channel, starts at 100%): a passed vote is rolled against the current chance; the chance and the roll result are shown to viewers (overlay/chat). Every passed vote, whether the roll succeeds or not, multiplies the chance by 0.8 (floor 10%). An Item that completes with no passed Skip Vote adds 10 percentage points (cap 100%). Admin/moderator skips neither roll nor change it. All numbers are Channel config.
   - Rationale: with +10 recovery after failed rolls, constant skip spam would converge to ~50% of Items skipped; counting every passed vote converges to the 10% floor.
-- Playlist Vote: picks the next Playlist after the current ends.
-- Next Vote: 5–10 candidates from the active Playlist, one vote each, winner plays next; no votes means first by order. Closes at the `start` of the Item's last open-ended credits segment, else 30 s before the end; a Credits Skip pressed earlier closes it early with the current tally.
+- Playlist Vote: started by an admin or moderator among 2 to 10 playlists for a given duration (it may run for hours); the winner is activated; no votes, no change.
+- Next Vote: 2 to 10 candidates (default 5) from the active Playlist, the one due next first, one vote each, the winner plays next; no votes means what was coming anyway. None while Items are queued by hand. Closes at the `start` of the Item's last open-ended credits segment, else 30 s before the end; a Credits Skip pressed earlier closes it early with the current tally.
 - Points/auction mode: future Voting Mode, not in stage one.
-Thresholds, window length, N/K are Channel config.
+Thresholds, window length and candidate counts are Channel settings: the config file gives the starting values, `ctl settings` changes them at runtime and the Channel state keeps the change. Votes arrive through the Control API with the voter named by the caller (platform and user); the runner records every voter per platform. Details and defaults: [PLAN.md](PLAN.md) M5.
 
 ## State and config
 Per-Channel SQLite (position, overrides, votes, identities) plus one YAML config (Output Profiles, roles/tokens, voting flags, paths). Secrets via env or separate file.

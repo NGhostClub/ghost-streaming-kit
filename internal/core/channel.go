@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"time"
 
 	"github.com/NGhostClub/ghost-streaming-kit/internal/clock"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/engine"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/voting"
 )
 
 type State string
@@ -22,8 +24,9 @@ const (
 )
 
 var (
-	ErrNotPlaying = errors.New("nothing is playing")
-	ErrStopped    = errors.New("channel stopped")
+	ErrNotInCredits = errors.New("the item is not in a credits segment")
+	ErrNotPlaying   = errors.New("nothing is playing")
+	ErrStopped      = errors.New("channel stopped")
 )
 
 type Config struct {
@@ -35,7 +38,9 @@ type Config struct {
 	// engine is told whenever it changes and at least every OverlayEvery (default 1 s).
 	Overlay      func(Status) string
 	OverlayEvery time.Duration
-	Logger       *slog.Logger
+	// Voting, when set, switches the votes on (each kind still has its own flag).
+	Voting *VotingConfig
+	Logger *slog.Logger
 }
 
 // Checkpoint is what a Channel needs to pick up where it left off.
@@ -60,6 +65,7 @@ type Status struct {
 	Next      *engine.Item
 	Queue     []engine.Item
 	LastError error
+	Votes     VoteStatus
 }
 
 type EventType string
@@ -71,6 +77,10 @@ const (
 	EvFailed   EventType = "failed"
 	EvQueue    EventType = "queue"
 	EvPlaylist EventType = "playlist"
+	// EvCreditsSkipped: someone with the right skipped the credits of the current Item.
+	EvCreditsSkipped EventType = "credits_skipped"
+	// EvVote: a vote opened, passed, closed or was decided; see Event.Vote.
+	EvVote EventType = "vote"
 )
 
 // Event is what subscribers (the Control API, bots) are told about.
@@ -80,6 +90,7 @@ type Event struct {
 	State State
 	Item  *engine.Item
 	Error string
+	Vote  *VoteEvent
 }
 
 // pending is the Item handed to the engine to play after the current one.
@@ -103,6 +114,15 @@ type Channel struct {
 	resuming *engine.Item // Item resumed at an offset; played from its start if that fails
 	subs     map[chan Event]struct{}
 	overlay  string // text last sent to the engine
+
+	skip        *voting.SkipVote
+	nextVote    *voting.NextVote
+	plVote      voting.PlaylistVote
+	settings    voting.Settings
+	cutShort    bool // the current Item was ended early by a skip (so it earns no Skip Chance)
+	reload      bool // the engine is restarting the current Item (credits skip), not starting a new one
+	notice      string
+	noticeUntil time.Time
 }
 
 func New(cfg Config, eng engine.Engine, clk clock.Clock) *Channel {
@@ -115,7 +135,7 @@ func New(cfg Config, eng engine.Engine, clk clock.Clock) *Channel {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
-	return &Channel{
+	c := &Channel{
 		cfg:  cfg,
 		eng:  eng,
 		clk:  clk,
@@ -123,6 +143,25 @@ func New(cfg Config, eng engine.Engine, clk clock.Clock) *Channel {
 		done: make(chan struct{}),
 		subs: map[chan Event]struct{}{},
 	}
+	c.initVoting()
+	return c
+}
+
+func (c *Channel) initVoting() {
+	v := c.cfg.Voting
+	if v == nil {
+		return
+	}
+	c.settings = v.Settings.WithDefaults()
+	chance, rnd := v.Chance, v.Rand
+	if chance <= 0 || chance > 1 {
+		chance = 1
+	}
+	if rnd == nil {
+		rnd = rand.Float64
+	}
+	c.skip = voting.NewSkipVote(c.settings.Skip, chance, rnd)
+	c.nextVote = voting.NewNextVote(c.settings.Next)
 }
 
 // Run owns the Channel until ctx is cancelled.
@@ -144,7 +183,7 @@ func (c *Channel) Run(ctx context.Context) error {
 		defer t.Stop()
 		tick = t.C()
 	}
-	if c.cfg.Overlay != nil {
+	if c.cfg.Overlay != nil || c.cfg.Voting != nil {
 		t := c.clk.NewTicker(c.cfg.OverlayEvery)
 		defer t.Stop()
 		overlayTick = t.C()
@@ -161,6 +200,7 @@ func (c *Channel) Run(ctx context.Context) error {
 		case <-tick:
 			c.save(ctx)
 		case <-overlayTick:
+			c.tickVotes(ctx)
 			c.updateOverlay(ctx)
 		case ev, ok := <-c.eng.Events():
 			if !ok {
@@ -234,11 +274,16 @@ func (c *Channel) onEvent(ctx context.Context, ev engine.Event) {
 	case engine.ItemStarted:
 		it := ev.Item
 		c.st.Current = &it
-		c.next = nil
+		if c.next != nil && c.next.item.ID == it.ID {
+			c.next = nil // the Item the engine held has started; any other one is still waiting
+		}
 		c.resuming = nil
 		c.setState(Playing)
-		c.handNext(ctx)
+		if c.next == nil {
+			c.handNext(ctx)
+		}
 		c.publish(Event{Type: EvStarted, Item: &it})
+		c.itemStartedVotes(ctx, it)
 		c.save(ctx)
 	case engine.ItemFailed:
 		c.st.LastError = ev.Err
@@ -261,7 +306,8 @@ func (c *Channel) onEvent(ctx context.Context, ev engine.Event) {
 			ended := ev.Item
 			c.publish(Event{Type: EvEnded, Item: &ended})
 		}
-		if c.next == nil {
+		c.itemEndedVotes(ev.Kind == engine.ItemEnded)
+		if c.next == nil && !c.reload {
 			c.st.Current = nil
 			c.setState(Slate)
 		}
@@ -354,17 +400,21 @@ func (c *Channel) refill(ctx context.Context) {
 // Enqueue puts an Item in the queue; queued Items play before the Playlist continues.
 func (c *Channel) Enqueue(ctx context.Context, it engine.Item) error {
 	return c.do(ctx, func(runCtx context.Context) error {
-		c.queue = append(c.queue, it)
-		if c.next != nil && c.next.fromPlaylist {
-			// a queued Item takes the place of the Playlist Item the engine was holding
-			c.pos = c.unpickedPos()
-			c.next = nil
-		}
-		c.refill(runCtx)
-		c.publish(Event{Type: EvQueue})
-		c.save(runCtx)
+		c.enqueue(runCtx, it)
 		return nil
 	})
+}
+
+func (c *Channel) enqueue(ctx context.Context, it engine.Item) {
+	c.queue = append(c.queue, it)
+	if c.next != nil && c.next.fromPlaylist {
+		// a queued Item takes the place of the Playlist Item the engine was holding
+		c.pos = c.unpickedPos()
+		c.next = nil
+	}
+	c.refill(ctx)
+	c.publish(Event{Type: EvQueue})
+	c.save(ctx)
 }
 
 // SetPlaylist replaces the Playlist; it plays from its start once the current Item ends.
@@ -442,8 +492,56 @@ func (c *Channel) Skip(ctx context.Context) error {
 		if c.st.State != Playing {
 			return ErrNotPlaying
 		}
+		c.cutShort = true
 		return c.eng.Skip(runCtx)
 	})
+}
+
+// SkipCredits jumps past the credits segment the current Item is in: to the end of the segment
+// (the Item is reloaded there), or to the next Item when the segment runs to the end. It is not
+// a Skip, so nothing that limits skips applies.
+func (c *Channel) SkipCredits(ctx context.Context) error {
+	return c.do(ctx, func(runCtx context.Context) error {
+		cur := c.st.Current
+		if c.st.State != Playing || cur == nil {
+			return ErrNotPlaying
+		}
+		pos := c.eng.Status().Position
+		for _, seg := range cur.Credits {
+			end := seg.End
+			if seg.OpenEnd {
+				end = cur.Duration
+			}
+			if pos < seg.Start || pos >= end {
+				continue
+			}
+			c.publish(Event{Type: EvCreditsSkipped, Item: cur})
+			if seg.OpenEnd {
+				return c.eng.Skip(runCtx)
+			}
+			// the engine will play the Item again from the end of the segment; the Item it held as
+			// next must not be lost when the next one is handed over after that restart
+			c.giveBackNext()
+			c.reload = true
+			it := *cur
+			it.Offset = seg.End
+			return c.eng.Load(runCtx, it)
+		}
+		return ErrNotInCredits
+	})
+}
+
+// giveBackNext returns the Item the engine holds as next to where it came from.
+func (c *Channel) giveBackNext() {
+	if c.next == nil {
+		return
+	}
+	if c.next.fromPlaylist {
+		c.pos = c.unpickedPos()
+	} else {
+		c.queue = append([]engine.Item{c.next.item}, c.queue...)
+	}
+	c.next = nil
 }
 
 func (c *Channel) Status(ctx context.Context) (Status, error) {
@@ -466,6 +564,7 @@ func (c *Channel) view() Status {
 	if c.st.Current != nil {
 		s.Position = c.eng.Status().Position
 	}
+	s.Votes = c.voteStatus()
 	return s
 }
 

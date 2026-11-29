@@ -28,6 +28,12 @@ const (
 	CmdPlaylist Command = "playlist"
 	CmdCredits  Command = "credits"
 	CmdTokens   Command = "tokens"
+	// CmdVote is a viewer casting a ballot; the voter's identity comes in the request, vouched for
+	// by whoever holds the token (a chat bot, later the Portal).
+	CmdVote        Command = "vote"
+	CmdVoteManage  Command = "votemanage" // open or close a playlist vote
+	CmdCreditsSkip Command = "creditsskip"
+	CmdSettings    Command = "settings"
 )
 
 // Principal is who is calling. Local is true only for the unix socket: Commands that change
@@ -78,6 +84,11 @@ func DefaultMatrix() Matrix {
 		CmdPlaylist: {Admin, Moderator},
 		CmdCredits:  {Admin, Moderator},
 		CmdTokens:   {Admin},
+
+		CmdVote:        {Admin, Moderator, Viewer},
+		CmdVoteManage:  {Admin, Moderator},
+		CmdCreditsSkip: {Admin, Moderator},
+		CmdSettings:    {Admin},
 	}
 }
 

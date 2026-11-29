@@ -146,3 +146,26 @@ func TestSocketPathDefaultsToTheWorkDir(t *testing.T) {
 		t.Fatalf("socket = %q", got)
 	}
 }
+
+func TestVotingSettingsFromTheFile(t *testing.T) {
+	c, err := config.Load(write(t, strings.Replace(minimal, "%s", "/o.ts", 1)+`
+voting:
+  skip:
+    enabled: true
+    window: 5m
+    min_votes: 4
+  next:
+    enabled: true
+    candidates: 7
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := c.Voting.WithDefaults()
+	if !s.Skip.Enabled || time.Duration(s.Skip.Window) != 5*time.Minute || s.Skip.MinVotes != 4 || s.Skip.Ratio != 0.6 || !s.Next.Enabled || s.Next.Candidates != 7 {
+		t.Fatalf("voting = %+v: named fields kept, the rest defaulted", s)
+	}
+	if _, err := config.Load(write(t, strings.Replace(minimal, "%s", "/o.ts", 1)+"voting:\n  skip:\n    ratio: 3\n")); err == nil {
+		t.Fatal("want an error for ratio 3")
+	}
+}

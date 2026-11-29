@@ -7,6 +7,12 @@ import (
 	"time"
 )
 
+// Segment is a stretch of an Item, counted in the file; OpenEnd means "to the end of the Item".
+type Segment struct {
+	Start, End time.Duration
+	OpenEnd    bool
+}
+
 // Item is one playable entry handed to the engine.
 type Item struct {
 	ID         string
@@ -19,6 +25,8 @@ type Item struct {
 	// BurnSubtitle burns the embedded subtitle stream SubtitleIndex into the picture (forced subs).
 	BurnSubtitle  bool
 	SubtitleIndex int
+	// Credits are the credits segments, for Credits Skip and for when the next-vote closes.
+	Credits []Segment
 }
 
 // Overlay is the data the engine renders over the stream.

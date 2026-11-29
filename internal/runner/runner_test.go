@@ -32,6 +32,12 @@ func TestItemFromLibrary(t *testing.T) {
 	if !it.BurnSubtitle || it.SubtitleIndex != 2 {
 		t.Fatalf("burn = %v index %d, want the forced text subtitle 2", it.BurnSubtitle, it.SubtitleIndex)
 	}
+	end := 130.5
+	withCredits := ItemFromLibrary("/a", library.Item{Path: "x.mkv", Duration: 200, Credits: []library.Segment{{Start: 100, End: &end}, {Start: 190}}})
+	if len(withCredits.Credits) != 2 || withCredits.Credits[0].End != 130500*time.Millisecond || withCredits.Credits[0].OpenEnd ||
+		!withCredits.Credits[1].OpenEnd || withCredits.Credits[1].End != 200*time.Second {
+		t.Fatalf("credits = %+v", withCredits.Credits)
+	}
 	if plain := ItemFromLibrary("/a", library.Item{Path: "x.mkv"}); plain.BurnSubtitle || plain.GainDB != 0 {
 		t.Fatalf("plain = %+v", plain)
 	}

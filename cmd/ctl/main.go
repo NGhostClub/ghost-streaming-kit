@@ -13,6 +13,7 @@ import (
 	"net/http"
 	neturl "net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -38,6 +39,14 @@ const usage = `usage: ctl [-socket PATH | -url URL -token TOKEN] <command>
   playlists delete <name>
   playlists activate <name>   play it from the top once the current item ends
   credits start|end           mark credits at the current position of the playing item
+  credits skip                skip past the credits the playing item is in
+  votes                       what is being voted on, with the tallies
+  vote skip for|against <platform> <user>      cast a ballot (chat bots use the API for this)
+  vote next|playlist <candidate> <platform> <user>   candidate: its number, id or name
+  vote playlist open [-d 30m] [name...]        put playlists to a vote (default: all inactive ones)
+  vote playlist close                          end it now and apply the result
+  settings                    show the voting settings
+  settings set key=value...   e.g. skip.enabled=true skip.window=5m next.candidates=7
   outputs                     how each Output is doing
   events                      follow events until interrupted
   token list                  list API tokens (unix socket only)
@@ -115,6 +124,14 @@ func (c *client) dispatch(args []string, stdin io.Reader) error {
 		return c.library(rest)
 	case cmd == "playlists":
 		return c.playlists(rest, stdin)
+	case cmd == "credits" && len(rest) == 1 && rest[0] == "skip":
+		return c.call("POST", "/credits/skip", nil)
+	case cmd == "votes" && len(rest) == 0:
+		return c.votes()
+	case cmd == "vote":
+		return c.vote(rest)
+	case cmd == "settings":
+		return c.settings(rest)
 	case cmd == "credits" && len(rest) == 1 && (rest[0] == "start" || rest[0] == "end"):
 		return c.call("POST", "/credits", map[string]string{"kind": rest[0]})
 	case cmd == "outputs" && len(rest) == 0:
@@ -402,6 +419,147 @@ func (c *client) outputs() error {
 			line += "\n                 last error: " + o.LastError
 		}
 		fmt.Fprintln(c.out, line)
+	}
+	return nil
+}
+
+func (c *client) vote(args []string) error {
+	switch {
+	case len(args) == 4 && args[0] == "skip":
+		return c.call("POST", "/votes/skip", map[string]string{"choice": args[1], "platform": args[2], "user": args[3]})
+	case len(args) == 4 && (args[0] == "next" || args[0] == "playlist") && args[1] != "open" && args[1] != "close":
+		return c.call("POST", "/votes/"+args[0], map[string]string{"candidate": args[1], "platform": args[2], "user": args[3]})
+	case len(args) == 2 && args[0] == "playlist" && args[1] == "close":
+		return c.call("POST", "/votes/playlist/close", nil)
+	case len(args) >= 2 && args[0] == "playlist" && args[1] == "open":
+		fs := flag.NewFlagSet("vote playlist open", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		d := fs.String("d", "", "")
+		if err := fs.Parse(args[2:]); err != nil {
+			return fmt.Errorf("usage: ctl vote playlist open [-d 30m] [name...]")
+		}
+		return c.call("POST", "/votes/playlist/open", map[string]any{"duration": *d, "playlists": fs.Args()})
+	}
+	return fmt.Errorf("unknown vote command (run ctl without arguments for help)")
+}
+
+func (c *client) votes() error {
+	raw, err := c.fetch("GET", "/votes", nil)
+	if err != nil {
+		return err
+	}
+	var v struct {
+		Skip struct {
+			Enabled, Open bool
+			For, Against  int
+			MinVotes      int `json:"min_votes"`
+			Chance        float64
+		}
+		Next, Playlist struct {
+			Open       bool
+			Candidates []struct {
+				N     int
+				Title string
+				Votes int
+			}
+		}
+		Notice string
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return err
+	}
+	switch {
+	case !v.Skip.Enabled:
+		fmt.Fprintf(c.out, "skip vote:     off (chance %.0f%%)\n", v.Skip.Chance*100)
+	case v.Skip.Open:
+		fmt.Fprintf(c.out, "skip vote:     open, %d/%d for, %d against, chance %.0f%%\n", v.Skip.For, v.Skip.MinVotes, v.Skip.Against, v.Skip.Chance*100)
+	default:
+		fmt.Fprintf(c.out, "skip vote:     closed (chance %.0f%%)\n", v.Skip.Chance*100)
+	}
+	for _, ch := range []struct {
+		name string
+		v    struct {
+			Open       bool
+			Candidates []struct {
+				N     int
+				Title string
+				Votes int
+			}
+		}
+	}{{"next vote", v.Next}, {"playlist vote", v.Playlist}} {
+		if !ch.v.Open {
+			fmt.Fprintf(c.out, "%-14s closed\n", ch.name+":")
+			continue
+		}
+		fmt.Fprintf(c.out, "%-14s open\n", ch.name+":")
+		for _, cand := range ch.v.Candidates {
+			fmt.Fprintf(c.out, "  %d  %-40s %d\n", cand.N, cand.Title, cand.Votes)
+		}
+	}
+	if v.Notice != "" {
+		fmt.Fprintf(c.out, "notice:        %s\n", v.Notice)
+	}
+	return nil
+}
+
+// settings shows or changes the voting settings: "set a.b=value" edits one field, typed like the
+// value it replaces.
+func (c *client) settings(args []string) error {
+	if len(args) == 0 {
+		return c.call("GET", "/settings", nil)
+	}
+	if args[0] != "set" || len(args) < 2 {
+		return fmt.Errorf("usage: ctl settings | ctl settings set key=value...")
+	}
+	raw, err := c.fetch("GET", "/settings", nil)
+	if err != nil {
+		return err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	for _, kv := range args[1:] {
+		path, val, ok := strings.Cut(kv, "=")
+		if !ok {
+			return fmt.Errorf("%q is not key=value", kv)
+		}
+		if err := setPath(doc, strings.Split(path, "."), val); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	return c.call("PUT", "/settings", doc)
+}
+
+func setPath(doc map[string]any, path []string, val string) error {
+	cur, ok := doc[path[0]]
+	if !ok {
+		return fmt.Errorf("no such setting")
+	}
+	if len(path) > 1 {
+		sub, ok := cur.(map[string]any)
+		if !ok {
+			return fmt.Errorf("no such setting")
+		}
+		return setPath(sub, path[1:], val)
+	}
+	switch cur.(type) {
+	case bool:
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return fmt.Errorf("want true or false")
+		}
+		doc[path[0]] = b
+	case float64:
+		f, err := strconv.ParseFloat(val, 64)
+		if err != nil {
+			return fmt.Errorf("want a number")
+		}
+		doc[path[0]] = f
+	case string:
+		doc[path[0]] = val
+	default:
+		return fmt.Errorf("not a single setting")
 	}
 	return nil
 }

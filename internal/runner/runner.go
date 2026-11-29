@@ -23,7 +23,10 @@ import (
 	"github.com/NGhostClub/ghost-streaming-kit/internal/outputs"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/overlay"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/store"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/voting"
 )
+
+func seconds(f float64) time.Duration { return time.Duration(f * float64(time.Second)) }
 
 // textSubtitles are the codecs the ffmpeg subtitles filter can burn in.
 var textSubtitles = map[string]bool{"subrip": true, "ass": true, "ssa": true, "mov_text": true, "webvtt": true}
@@ -35,10 +38,19 @@ func ItemFromLibrary(archive string, it library.Item) engine.Item {
 		ID:       it.ID,
 		Path:     filepath.Join(archive, filepath.FromSlash(it.Path)),
 		Title:    it.Title,
-		Duration: time.Duration(it.Duration * float64(time.Second)),
+		Duration: seconds(it.Duration),
 	}
 	if it.GainDB != nil {
 		out.GainDB = *it.GainDB
+	}
+	for _, c := range it.Credits {
+		seg := engine.Segment{Start: seconds(c.Start), OpenEnd: c.End == nil}
+		if c.End != nil {
+			seg.End = seconds(*c.End)
+		} else {
+			seg.End = out.Duration
+		}
+		out.Credits = append(out.Credits, seg)
 	}
 	for _, s := range it.Subtitles {
 		if s.Forced && textSubtitles[s.Codec] {
@@ -148,11 +160,16 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	fanDone := make(chan struct{})
 	go func() { fan.Run(fanCtx, eng.Streams()); close(fanDone) }()
 
+	votingCfg, err := votingConfig(ctx, cfg, st, plays, log)
+	if err != nil {
+		return err
+	}
 	ch := core.New(core.Config{
 		Playlist:        playlist,
 		Checkpoint:      &checkpoints{store: st, resolve: resolve, log: log},
 		CheckpointEvery: cfg.CheckpointEvery,
 		Overlay:         overlay.NowPlaying,
+		Voting:          votingCfg,
 		Logger:          log,
 	}, eng, clock.Real{})
 	plays.Channel = ch
@@ -224,5 +241,51 @@ func serveAPI(cfg config.Config, srv *api.Server, st *store.Store, log *slog.Log
 			}
 		}
 		os.Remove(sock)
+	}, nil
+}
+
+const (
+	chanceKey   = "skip_chance"
+	settingsKey = "voting_settings"
+)
+
+// votingConfig starts from what the state database remembers (the Skip Chance, settings changed
+// through the API) and falls back to the config file.
+func votingConfig(ctx context.Context, cfg config.Config, st *store.Store, plays *Playlists, log *slog.Logger) (*core.VotingConfig, error) {
+	settings := cfg.Voting.WithDefaults()
+	var stored voting.Settings
+	if ok, err := st.Get(ctx, settingsKey, &stored); err != nil {
+		return nil, err
+	} else if ok {
+		settings = stored
+	}
+	chance := 1.0
+	if _, err := st.Get(ctx, chanceKey, &chance); err != nil {
+		return nil, err
+	}
+	put := func(key string, v any) {
+		if err := st.Put(context.Background(), key, v); err != nil {
+			log.Error("saving state", "key", key, "err", err)
+		}
+	}
+	return &core.VotingConfig{
+		Settings:     settings,
+		Chance:       chance,
+		SaveChance:   func(c float64) { put(chanceKey, c) },
+		SaveSettings: func(s voting.Settings) { put(settingsKey, s) },
+		RecordVoter: func(v voting.Voter) {
+			if err := st.RecordVote(context.Background(), v.Platform, v.ID); err != nil {
+				log.Error("recording a voter", "err", err)
+			}
+		},
+		// Activate calls back into the Channel, which is what is calling here: do it on the side
+		ActivatePlaylist: func(_ context.Context, name string) error {
+			go func() {
+				if err := plays.Activate(context.Background(), name); err != nil {
+					log.Error("activating the winning playlist", "playlist", name, "err", err)
+				}
+			}()
+			return nil
+		},
 	}, nil
 }

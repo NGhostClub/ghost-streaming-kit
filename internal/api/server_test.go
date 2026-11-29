@@ -21,6 +21,7 @@ import (
 	"github.com/NGhostClub/ghost-streaming-kit/internal/outputs"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/runner"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/store"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/voting"
 )
 
 type rig struct {
@@ -48,7 +49,7 @@ func newRig(t *testing.T, matrix api.Matrix, playlist ...string) *rig {
 	t.Cleanup(func() { lib.Close(); st.Close() })
 
 	ctx := context.Background()
-	for _, p := range []string{"a.mkv", "b.mkv", "c.mkv"} {
+	for _, p := range []string{"a.mkv", "b.mkv", "c.mkv", "d.mkv"} {
 		if err := lib.Upsert(ctx, library.Item{Path: p, Title: p, Duration: 60}); err != nil {
 			t.Fatal(err)
 		}
@@ -67,7 +68,11 @@ func newRig(t *testing.T, matrix api.Matrix, playlist ...string) *rig {
 	}
 
 	eng := fake.New()
-	ch := core.New(core.Config{Playlist: pl}, eng, clock.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)))
+	settings := voting.DefaultSettings()
+	settings.Skip.Enabled, settings.Next.Enabled = true, true
+	ch := core.New(core.Config{Playlist: pl, Voting: &core.VotingConfig{Settings: settings, Rand: func() float64 { return 0 },
+		ActivatePlaylist: func(context.Context, string) error { return nil }}},
+		eng, clock.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)))
 	plays.Channel = ch
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
@@ -117,6 +122,12 @@ func call(t *testing.T, srv *httptest.Server, method, path, token string, body a
 func (r *rig) playing(id string) {
 	r.t.Helper()
 	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: item(id)})
+	r.waitPlaying()
+}
+
+// waitPlaying waits until the Channel plays an Item that the test already announced.
+func (r *rig) waitPlaying() {
+	r.t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, st := call(r.t, r.local, "GET", "/status", "", nil); st["state"] == "playing" {
@@ -272,7 +283,7 @@ func TestLibrarySearchAndItem(t *testing.T) {
 		t.Fatalf("flag search = %v", out)
 	}
 	_, out = call(t, r.local, "GET", "/library?limit=1&offset=1", "", nil)
-	if out["total"].(float64) != 4 || len(out["items"].([]any)) != 1 {
+	if out["total"].(float64) != 5 || len(out["items"].([]any)) != 1 {
 		t.Fatalf("page = %v", out)
 	}
 	if code, _ := call(t, r.local, "GET", "/library?limit=x", "", nil); code != http.StatusBadRequest {
@@ -440,4 +451,157 @@ func TestEventsStreamSnapshotThenChanges(t *testing.T) {
 	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: item("x")})
 	expect("state")
 	expect("started")
+}
+
+func TestSkipVoteOverHTTP(t *testing.T) {
+	r := newRig(t, nil, "a.mkv", "b.mkv")
+	viewer := r.token("viewer")
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: item("x")})
+	r.playing("x")
+
+	vote := func(user, choice string) (int, map[string]any) {
+		return call(t, r.remote, "POST", "/votes/skip", viewer, map[string]string{"platform": "twitch", "user": user, "choice": choice})
+	}
+	if code, _ := vote("", "for"); code != http.StatusBadRequest {
+		t.Fatalf("no user = %d, want 400", code)
+	}
+	if code, _ := vote("u1", "maybe"); code != http.StatusBadRequest {
+		t.Fatalf("bad choice = %d, want 400", code)
+	}
+	for _, u := range []string{"u1", "u2"} {
+		if code, out := vote(u, "for"); code != http.StatusOK || out["passed"] != false {
+			t.Fatalf("%s = %d %v", u, code, out)
+		}
+	}
+	code, out := vote("u3", "for")
+	if code != http.StatusOK || out["passed"] != true || out["skipped"] != true || out["for"].(float64) != 3 {
+		t.Fatalf("third vote = %d %v", code, out)
+	}
+	if r.eng.Skips() != 1 {
+		t.Fatalf("engine skips = %d, want 1", r.eng.Skips())
+	}
+	if code, _ := vote("u4", "for"); code != http.StatusConflict {
+		t.Fatalf("after the decision = %d, want 409 (closed)", code)
+	}
+
+	_, st := call(t, r.remote, "GET", "/votes", viewer, nil)
+	skip := st["skip"].(map[string]any)
+	if skip["open"] != false || skip["chance"].(float64) != 0.8 || st["notice"] == "" {
+		t.Fatalf("votes = %v", st)
+	}
+}
+
+func TestVotingFlagOffIsForbidden(t *testing.T) {
+	r := newRig(t, nil, "a.mkv", "b.mkv")
+	r.playing("x")
+	if code, _ := call(t, r.local, "PUT", "/settings", "", map[string]any{"skip": map[string]any{"enabled": false}}); code != http.StatusOK {
+		t.Fatalf("settings = %d", code)
+	}
+	code, _ := call(t, r.local, "POST", "/votes/skip", "", map[string]string{"platform": "t", "user": "u", "choice": "for"})
+	if code != http.StatusForbidden {
+		t.Fatalf("vote with the flag off = %d, want 403", code)
+	}
+}
+
+func TestNextVoteOverHTTPByNumberIdOrTitle(t *testing.T) {
+	r := newRig(t, nil, "a.mkv", "b.mkv", "c.mkv", "d.mkv")
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: engine.Item{ID: library.ItemID("a.mkv"), Title: "a.mkv", Duration: 100 * time.Second}})
+	r.waitPlaying()
+
+	_, st := call(t, r.local, "GET", "/votes", "", nil)
+	next := st["next"].(map[string]any)
+	cands := next["candidates"].([]any)
+	if next["open"] != true || len(cands) != 3 || cands[0].(map[string]any)["n"].(float64) != 1 {
+		t.Fatalf("next vote = %v", next)
+	}
+	if code, _ := call(t, r.local, "POST", "/votes/next", "", map[string]string{"platform": "t", "user": "u1", "candidate": "3"}); code != http.StatusOK {
+		t.Fatalf("by number = %d", code)
+	}
+	if code, _ := call(t, r.local, "POST", "/votes/next", "", map[string]string{"platform": "t", "user": "u2", "candidate": library.ItemID("d.mkv")}); code != http.StatusOK {
+		t.Fatalf("by id = %d", code)
+	}
+	if code, _ := call(t, r.local, "POST", "/votes/next", "", map[string]string{"platform": "t", "user": "u3", "candidate": "C.MKV"}); code != http.StatusOK {
+		t.Fatalf("by title = %d", code)
+	}
+	for _, bad := range []string{"0", "9", "nope"} {
+		if code, _ := call(t, r.local, "POST", "/votes/next", "", map[string]string{"platform": "t", "user": "u9", "candidate": bad}); code != http.StatusNotFound {
+			t.Errorf("candidate %q = %d, want 404", bad, code)
+		}
+	}
+	_, st = call(t, r.local, "GET", "/votes", "", nil)
+	cands = st["next"].(map[string]any)["candidates"].([]any)
+	// c got one vote (by title), d two (by number and by id)
+	if cands[1].(map[string]any)["votes"].(float64) != 1 || cands[2].(map[string]any)["votes"].(float64) != 2 {
+		t.Fatalf("tally = %v", cands)
+	}
+}
+
+func TestPlaylistVoteOverHTTP(t *testing.T) {
+	r := newRig(t, nil, "a.mkv")
+	for _, p := range []string{"night", "kids"} {
+		if code, _ := call(t, r.local, "PUT", "/playlists/"+p, "", map[string]any{"items": []string{"b.mkv"}}); code != http.StatusOK {
+			t.Fatalf("create %s = %d", p, code)
+		}
+	}
+	if code, _ := call(t, r.remote, "POST", "/votes/playlist/open", r.token("viewer"), map[string]any{}); code != http.StatusForbidden {
+		t.Fatalf("a viewer opening a vote = %d, want 403", code)
+	}
+	if code, _ := call(t, r.local, "POST", "/votes/playlist/open", "", map[string]any{"duration": "soon"}); code != http.StatusBadRequest {
+		t.Fatalf("bad duration = %d, want 400", code)
+	}
+	code, out := call(t, r.local, "POST", "/votes/playlist/open", "", map[string]any{"duration": "2h"})
+	if code != http.StatusOK || len(out["playlists"].([]any)) != 2 {
+		t.Fatalf("open = %d %v, want the two inactive playlists", code, out)
+	}
+	if code, _ := call(t, r.local, "POST", "/votes/playlist", "", map[string]string{"platform": "t", "user": "u1", "candidate": "night"}); code != http.StatusOK {
+		t.Fatalf("vote by name = %d", code)
+	}
+	if code, _ := call(t, r.local, "POST", "/votes/playlist/close", "", nil); code != http.StatusOK {
+		t.Fatalf("close = %d", code)
+	}
+	if code, _ := call(t, r.local, "POST", "/votes/playlist", "", map[string]string{"platform": "t", "user": "u2", "candidate": "1"}); code != http.StatusConflict && code != http.StatusNotFound {
+		t.Fatalf("vote after closing = %d, want it refused", code)
+	}
+}
+
+func TestSettingsAreAdminOnlyAndPartialUpdatesKeepTheRest(t *testing.T) {
+	r := newRig(t, nil)
+	if code, _ := call(t, r.remote, "GET", "/settings", r.token("moderator"), nil); code != http.StatusForbidden {
+		t.Fatalf("moderator reading settings = %d, want 403", code)
+	}
+	code, out := call(t, r.local, "PUT", "/settings", "", map[string]any{"skip": map[string]any{"min_votes": 5, "window": "3m"}})
+	if code != http.StatusOK {
+		t.Fatalf("put = %d %v", code, out)
+	}
+	skip := out["skip"].(map[string]any)
+	if skip["min_votes"].(float64) != 5 || skip["window"] != "3m0s" || skip["ratio"].(float64) != 0.6 || skip["enabled"] != true {
+		t.Fatalf("skip settings = %v, want min_votes and window changed, the rest kept", skip)
+	}
+	if code, _ := call(t, r.local, "PUT", "/settings", "", map[string]any{"skip": map[string]any{"ratio": 9}}); code != http.StatusBadRequest {
+		t.Fatalf("invalid = %d, want 400", code)
+	}
+}
+
+func TestSkipCreditsOverHTTP(t *testing.T) {
+	r := newRig(t, nil)
+	if code, _ := call(t, r.local, "POST", "/credits/skip", "", nil); code != http.StatusConflict {
+		t.Fatalf("nothing playing = %d, want 409", code)
+	}
+	it := item("x")
+	it.Credits = []engine.Segment{{Start: 40 * time.Second, End: 50 * time.Second}}
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: it})
+	r.waitPlaying()
+	if code, _ := call(t, r.local, "POST", "/credits/skip", "", nil); code != http.StatusConflict {
+		t.Fatalf("outside the credits = %d, want 409", code)
+	}
+	r.eng.SetStatus(engine.Status{Position: 45 * time.Second})
+	if code, _ := call(t, r.remote, "POST", "/credits/skip", r.token("viewer"), nil); code != http.StatusForbidden {
+		t.Fatalf("viewer = %d, want 403", code)
+	}
+	if code, _ := call(t, r.remote, "POST", "/credits/skip", r.token("moderator"), nil); code != http.StatusOK {
+		t.Fatalf("moderator = %d, want 200", code)
+	}
+	if loaded := r.eng.Loaded(); loaded[len(loaded)-1].Offset != 50*time.Second {
+		t.Fatalf("loaded %+v, want the Item again at 50 s", loaded[len(loaded)-1])
+	}
 }

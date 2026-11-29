@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/NGhostClub/ghost-streaming-kit/internal/core"
@@ -15,6 +16,7 @@ import (
 	"github.com/NGhostClub/ghost-streaming-kit/internal/library"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/outputs"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/store"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/voting"
 )
 
 type Channel interface {
@@ -24,6 +26,14 @@ type Channel interface {
 	SetPlaylist(ctx context.Context, items []engine.Item) error
 	Playlist(ctx context.Context) ([]engine.Item, error)
 	Subscribe(ctx context.Context) (<-chan core.Event, func(), error)
+	SkipCredits(ctx context.Context) error
+	CastSkip(ctx context.Context, v voting.Voter, forSkip bool) (voting.SkipResult, error)
+	CastNext(ctx context.Context, v voting.Voter, candidate int) error
+	CastPlaylist(ctx context.Context, v voting.Voter, candidate int) error
+	OpenPlaylistVote(ctx context.Context, names []string, d time.Duration) error
+	ClosePlaylistVote(ctx context.Context) error
+	VotingSettings(ctx context.Context) (voting.Settings, error)
+	SetVotingSettings(ctx context.Context, s voting.Settings) error
 }
 
 // Credits is the part of the Library the API writes to (mark-credits).
@@ -138,6 +148,15 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 	route("DELETE /playlists/{name}", CmdPlaylist, s.deletePlaylist)
 	route("POST /playlists/{name}/activate", CmdPlaylist, s.activatePlaylist)
 	route("POST /credits", CmdCredits, s.credits)
+	route("POST /credits/skip", CmdCreditsSkip, s.skipCredits)
+	route("GET /votes", CmdStatus, s.votes)
+	route("POST /votes/skip", CmdVote, s.voteSkip)
+	route("POST /votes/next", CmdVote, s.voteChoice("next"))
+	route("POST /votes/playlist", CmdVote, s.voteChoice("playlist"))
+	route("POST /votes/playlist/open", CmdVoteManage, s.openPlaylistVote)
+	route("POST /votes/playlist/close", CmdVoteManage, s.closePlaylistVote)
+	route("GET /settings", CmdSettings, s.getSettings)
+	route("PUT /settings", CmdSettings, s.putSettings)
 	route("GET /tokens", CmdTokens, s.listTokens)
 	route("POST /tokens", CmdTokens, s.createToken)
 	route("DELETE /tokens/{name}", CmdTokens, s.deleteToken)
@@ -202,8 +221,12 @@ func writeError(w http.ResponseWriter, code int, msg string) {
 // fail maps an error to a status code.
 func fail(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, core.ErrNotPlaying):
+	case errors.Is(err, core.ErrNotPlaying), errors.Is(err, core.ErrNotInCredits), errors.Is(err, voting.ErrClosed):
 		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, voting.ErrDisabled), errors.Is(err, core.ErrVotingOff):
+		writeError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, voting.ErrNoSuchCandidate):
+		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, library.ErrNotFound), errors.Is(err, store.ErrNoPlaylist):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrBadName):
@@ -590,12 +613,24 @@ func (s *Server) deleteToken(w http.ResponseWriter, r *http.Request, p Principal
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+type voteEventJSON struct {
+	Kind    string  `json:"kind"`
+	Action  string  `json:"action"`
+	For     int     `json:"for,omitempty"`
+	Against int     `json:"against,omitempty"`
+	Passed  bool    `json:"passed,omitempty"`
+	Skipped bool    `json:"skipped,omitempty"`
+	Chance  float64 `json:"chance,omitempty"`
+	Winner  string  `json:"winner,omitempty"`
+}
+
 type eventJSON struct {
 	Type  core.EventType `json:"type"`
 	Time  time.Time      `json:"time"`
 	State core.State     `json:"state,omitempty"`
 	Item  *itemJSON      `json:"item,omitempty"`
 	Error string         `json:"error,omitempty"`
+	Vote  *voteEventJSON `json:"vote,omitempty"`
 }
 
 // events streams Server-Sent Events: a status snapshot first, then every change.
@@ -642,7 +677,11 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, _ Principal) {
 			if !ok {
 				return
 			}
-			if !send(string(ev.Type), eventJSON{Type: ev.Type, Time: ev.Time, State: ev.State, Item: toItemPtr(ev.Item), Error: ev.Error}) {
+			ej := eventJSON{Type: ev.Type, Time: ev.Time, State: ev.State, Item: toItemPtr(ev.Item), Error: ev.Error}
+			if v := ev.Vote; v != nil {
+				ej.Vote = &voteEventJSON{v.Kind, v.Action, v.For, v.Against, v.Passed, v.Skipped, v.Chance, v.Winner}
+			}
+			if !send(string(ev.Type), ej) {
 				return
 			}
 		}
@@ -655,4 +694,236 @@ func TokensFromStore(st *store.Store) TokenLookup {
 		t, ok, err := st.TokenBySecret(ctx, secret)
 		return t.Name, Role(t.Role), ok, err
 	}
+}
+
+func (s *Server) skipCredits(w http.ResponseWriter, r *http.Request, p Principal) {
+	if err := s.Channel.SkipCredits(r.Context()); err != nil {
+		fail(w, err)
+		return
+	}
+	s.Logger.Info("credits skipped", "by", p.Name)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+type choiceJSON struct {
+	N     int    `json:"n"` // the number to vote with, from 1
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Votes int    `json:"votes"`
+}
+
+type choiceVoteJSON struct {
+	Open       bool         `json:"open"`
+	CloseAt    *time.Time   `json:"close_at,omitempty"`
+	Candidates []choiceJSON `json:"candidates"`
+}
+
+func toChoice(st voting.ChoiceStatus) choiceVoteJSON {
+	out := choiceVoteJSON{Open: st.Open, Candidates: []choiceJSON{}}
+	if st.Open {
+		t := st.CloseAt
+		out.CloseAt = &t
+	}
+	for i, c := range st.Candidates {
+		out.Candidates = append(out.Candidates, choiceJSON{i + 1, c.ID, c.Title, c.Votes})
+	}
+	return out
+}
+
+func (s *Server) votes(w http.ResponseWriter, r *http.Request, _ Principal) {
+	st, err := s.Channel.Status(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	v := st.Votes
+	skip := map[string]any{"enabled": v.Skip.Enabled, "open": v.Skip.Open, "for": v.Skip.For, "against": v.Skip.Against,
+		"min_votes": v.Skip.MinVotes, "chance": v.Skip.Chance}
+	if v.Skip.Open {
+		skip["deadline"] = v.Skip.Deadline
+	}
+	next := toChoice(v.Next)
+	writeJSON(w, http.StatusOK, map[string]any{"skip": skip, "next": next, "playlist": toChoice(v.Playlist), "notice": v.Notice})
+}
+
+// voter reads who is voting from the request: identities exist per platform, and the caller
+// vouches for them.
+type voterBody struct {
+	Platform string `json:"platform"`
+	User     string `json:"user"`
+}
+
+func (b voterBody) voter() (voting.Voter, error) {
+	p, u := strings.TrimSpace(b.Platform), strings.TrimSpace(b.User)
+	if p == "" || u == "" || len(p) > 32 || len(u) > 64 {
+		return voting.Voter{}, errors.New("platform (up to 32 characters) and user (up to 64) are required")
+	}
+	return voting.Voter{Platform: p, ID: u}, nil
+}
+
+func (s *Server) voteSkip(w http.ResponseWriter, r *http.Request, _ Principal) {
+	var body struct {
+		voterBody
+		Choice string `json:"choice"` // "for" or "against"
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	v, err := body.voter()
+	if err == nil && body.Choice != "for" && body.Choice != "against" {
+		err = errors.New(`choice must be "for" or "against"`)
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.Channel.CastSkip(r.Context(), v, body.Choice == "for")
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"for": res.For, "against": res.Against, "passed": res.Passed,
+		"skipped": res.Skipped, "chance": res.Chance})
+}
+
+// voteChoice serves the votes among candidates ("next" Item, "playlist").
+func (s *Server) voteChoice(kind string) func(http.ResponseWriter, *http.Request, Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ Principal) {
+		var body struct {
+			voterBody
+			Candidate string `json:"candidate"` // its number from 1, its id or its name
+		}
+		if !decode(w, r, &body) {
+			return
+		}
+		v, err := body.voter()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		st, err := s.Channel.Status(r.Context())
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		cands := st.Votes.Next.Candidates
+		if kind == "playlist" {
+			cands = st.Votes.Playlist.Candidates
+		}
+		idx, err := pickCandidate(cands, body.Candidate)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		if kind == "playlist" {
+			err = s.Channel.CastPlaylist(r.Context(), v, idx)
+		} else {
+			err = s.Channel.CastNext(r.Context(), v, idx)
+		}
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "candidate": cands[idx].Title})
+	}
+}
+
+// pickCandidate finds the candidate a ballot names: "2" is the second one, anything else is
+// matched against ids and titles.
+func pickCandidate(cands []voting.Candidate, ref string) (int, error) {
+	ref = strings.TrimSpace(ref)
+	if n, err := strconv.Atoi(ref); err == nil {
+		if n >= 1 && n <= len(cands) {
+			return n - 1, nil
+		}
+		return 0, fmt.Errorf("%w: %s", voting.ErrNoSuchCandidate, ref)
+	}
+	for i, c := range cands {
+		if strings.EqualFold(c.ID, ref) || strings.EqualFold(c.Title, ref) {
+			return i, nil
+		}
+	}
+	return 0, fmt.Errorf("%w: %q", voting.ErrNoSuchCandidate, ref)
+}
+
+func (s *Server) openPlaylistVote(w http.ResponseWriter, r *http.Request, p Principal) {
+	var body struct {
+		Playlists []string `json:"playlists"` // default: every playlist but the active one
+		Duration  string   `json:"duration"`  // default 30m
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	d := 30 * time.Minute
+	if body.Duration != "" {
+		var err error
+		if d, err = time.ParseDuration(body.Duration); err != nil || d <= 0 {
+			writeError(w, http.StatusBadRequest, "duration must be like 30m or 2h")
+			return
+		}
+	}
+	names := body.Playlists
+	if len(names) == 0 {
+		list, err := s.Playlists.List(r.Context())
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		for _, pl := range list {
+			if !pl.Active && pl.Items > 0 {
+				names = append(names, pl.Name)
+			}
+		}
+	}
+	if err := s.Channel.OpenPlaylistVote(r.Context(), names, d); err != nil {
+		if errors.Is(err, core.ErrVotingOff) {
+			fail(w, err)
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.Logger.Info("playlist vote opened", "by", p.Name, "playlists", names, "for", d)
+	writeJSON(w, http.StatusOK, map[string]any{"playlists": names, "duration": d.String()})
+}
+
+func (s *Server) closePlaylistVote(w http.ResponseWriter, r *http.Request, p Principal) {
+	if err := s.Channel.ClosePlaylistVote(r.Context()); err != nil {
+		fail(w, err)
+		return
+	}
+	s.Logger.Info("playlist vote closed", "by", p.Name)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) getSettings(w http.ResponseWriter, r *http.Request, _ Principal) {
+	set, err := s.Channel.VotingSettings(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, set)
+}
+
+// putSettings replaces the voting settings; fields left out of the body keep their defaults.
+func (s *Server) putSettings(w http.ResponseWriter, r *http.Request, p Principal) {
+	cur, err := s.Channel.VotingSettings(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	set := cur // a partial body changes only what it names
+	if !decode(w, r, &set) {
+		return
+	}
+	if err := s.Channel.SetVotingSettings(r.Context(), set); err != nil {
+		if errors.Is(err, core.ErrVotingOff) {
+			fail(w, err)
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.Logger.Info("voting settings changed", "by", p.Name)
+	s.getSettings(w, r, p)
 }

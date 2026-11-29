@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/NGhostClub/ghost-streaming-kit/internal/voting"
 )
 
 type Encode struct {
@@ -56,6 +58,9 @@ type Config struct {
 	Playlist        []string      `yaml:"playlist"` // Library paths, relative to Archive
 	CheckpointEvery time.Duration `yaml:"checkpoint_every"`
 	API             API           `yaml:"api"`
+	// Voting holds the starting settings; once changed through the API, the Channel's state
+	// database keeps the current ones.
+	Voting voting.Settings `yaml:"voting"`
 }
 
 var outputName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
@@ -131,6 +136,9 @@ func (c Config) validate() error {
 			errs = append(errs, fmt.Errorf("output %q: format must be flv or mpegts", o.Name))
 		}
 		seen[o.Name] = true
+	}
+	if err := c.Voting.WithDefaults().Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("voting: %w", err))
 	}
 	if c.API.Listen != "" {
 		host, _, err := net.SplitHostPort(c.API.Listen)

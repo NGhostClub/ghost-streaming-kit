@@ -525,3 +525,79 @@ func TestOverlayFollowsStatusAndOnlyChangesWhenTheTextDoes(t *testing.T) {
 	clk.Advance(time.Second) // the next overlay tick picks the position up
 	waitFor(t, func() bool { return eng.Overlay() == "a @7s" })
 }
+
+func withCredits(id string) engine.Item {
+	it := item(id)
+	it.Duration = 100 * time.Second
+	it.Credits = []engine.Segment{
+		{Start: 40 * time.Second, End: 50 * time.Second},                 // a mid-credits scene follows
+		{Start: 90 * time.Second, End: 100 * time.Second, OpenEnd: true}, // the closing credits
+	}
+	return it
+}
+
+func TestSkipCreditsReloadsTheItemAtTheEndOfTheSegmentAndKeepsTheNextOne(t *testing.T) {
+	h := start(t, withCredits("a"), item("b"))
+	h.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: withCredits("a")})
+	h.eventually("next b", func(s core.Status) bool { return s.State == core.Playing && s.Next != nil && s.Next.ID == "b" })
+
+	h.eng.SetStatus(engine.Status{Position: 45 * time.Second})
+	if err := h.ch.SkipCredits(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	loaded := h.eng.Loaded()
+	last := loaded[len(loaded)-1]
+	if last.ID != "a" || last.Offset != 50*time.Second {
+		t.Fatalf("loaded %+v, want a again at 50 s", last)
+	}
+	// the engine restarts the Item: when it reports it started, b is still what comes next
+	h.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: last})
+	h.eventually("b still next", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "b" })
+	if s, _ := h.ch.Status(h.ctx); s.State != core.Playing {
+		t.Fatalf("state = %s", s.State)
+	}
+}
+
+func TestSkipCreditsInOpenEndedCreditsSkipsToTheNextItem(t *testing.T) {
+	h := start(t, withCredits("a"), item("b"))
+	h.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: withCredits("a")})
+	h.eventually("playing", func(s core.Status) bool { return s.State == core.Playing })
+	h.eng.SetStatus(engine.Status{Position: 95 * time.Second})
+	if err := h.ch.SkipCredits(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if h.eng.Skips() != 1 || len(h.eng.Loaded()) != 1 {
+		t.Fatalf("skips = %d loaded = %d, want one skip and no reload", h.eng.Skips(), len(h.eng.Loaded()))
+	}
+}
+
+func TestSkipCreditsOutsideCredits(t *testing.T) {
+	h := start(t, withCredits("a"))
+	if err := h.ch.SkipCredits(h.ctx); !errors.Is(err, core.ErrNotPlaying) {
+		t.Fatalf("while starting: %v", err)
+	}
+	h.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: withCredits("a")})
+	h.eventually("playing", func(s core.Status) bool { return s.State == core.Playing })
+	for _, pos := range []time.Duration{10 * time.Second, 50 * time.Second, 89 * time.Second} {
+		h.eng.SetStatus(engine.Status{Position: pos})
+		if err := h.ch.SkipCredits(h.ctx); !errors.Is(err, core.ErrNotInCredits) {
+			t.Errorf("at %v: %v, want ErrNotInCredits (the end of a segment is outside it)", pos, err)
+		}
+	}
+	if h.eng.Skips() != 0 {
+		t.Fatalf("skips = %d, want none", h.eng.Skips())
+	}
+}
+
+func TestAnItemQueuedWhileTheFirstOneLoadsIsNotLost(t *testing.T) {
+	h := start(t, item("a"), item("b"))
+	h.eventually("starting", func(s core.Status) bool { return s.State == core.Starting })
+	if err := h.ch.Enqueue(h.ctx, item("x")); err != nil {
+		t.Fatal(err)
+	}
+	h.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: item("a")}) // the initial Item starts, x is still waiting
+	h.eventually("x still next", func(s core.Status) bool { return s.State == core.Playing && s.Next != nil && s.Next.ID == "x" })
+	h.eng.Emit(engine.Event{Kind: engine.ItemEnded, Item: item("a")})
+	h.started("x")
+	h.eventually("then the Playlist", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "b" })
+}
