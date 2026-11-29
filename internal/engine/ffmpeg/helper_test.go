@@ -89,6 +89,10 @@ type run struct {
 }
 
 func helperEncoder(args []string) {
+	if os.Getenv("HELPER_STALL") == "1" {
+		time.Sleep(2 * time.Second) // an encoder that stopped reading its inputs
+		return
+	}
 	var ins []string
 	for i := 0; i < len(args)-1; i++ {
 		if args[i] == "-i" {

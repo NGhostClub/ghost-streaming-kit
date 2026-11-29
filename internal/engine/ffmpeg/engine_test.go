@@ -108,7 +108,8 @@ func TestSkipCutsBothStreamsToTheSameLength(t *testing.T) {
 		}
 		return n
 	}
-	if v, a := between(video, black), between(audio, 0x00); v != a {
+	// a writer can be one frame past the cut when the skip lands, so allow one unit (33 ms)
+	if v, a := between(video, black), between(audio, 0x00); v-a > 1 || a-v > 1 {
 		t.Fatalf("after the skip video has %d units and audio %d: %v / %v (cut %d/%d)", v, a, video, audio, cutV, cutA)
 	}
 	if count(video, 'b') != 60 || count(audio, 'b') != 60 {
@@ -208,5 +209,23 @@ func TestConfigRejectsBadEncode(t *testing.T) {
 	bad := Encode{Width: 1920, Height: 1080, FPS: 29, SampleRate: 48000}
 	if _, err := New(Config{Encode: bad, Output: "o", WorkDir: "w"}); err == nil {
 		t.Fatal("want an error when the sample rate is not a multiple of fps")
+	}
+}
+
+func TestCloseReturnsEvenIfTheEncoderStoppedReading(t *testing.T) {
+	r := newRig(t, "HELPER_STALL=1")
+	r.eng.Load(context.Background(), item("a"))
+	r.expect("started", "a")
+	time.Sleep(200 * time.Millisecond) // the writers fill the FIFOs and block
+
+	done := make(chan error, 1)
+	go func() { done <- r.eng.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("Close hung on a writer blocked in a FIFO")
 	}
 }

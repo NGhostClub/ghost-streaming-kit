@@ -123,10 +123,10 @@ func (e *Engine) Start(ctx context.Context) error {
 	// O_RDWR: a write-only open would block until the encoder opens the FIFO, and the encoder
 	// probes its first input before it opens the second.
 	var err error
-	if e.vout, err = os.OpenFile(vf, os.O_RDWR, 0); err != nil {
+	if e.vout, err = openFIFO(vf); err != nil {
 		return err
 	}
-	if e.aout, err = os.OpenFile(af, os.O_RDWR, 0); err != nil {
+	if e.aout, err = openFIFO(af); err != nil {
 		return err
 	}
 	go func() {
@@ -147,6 +147,16 @@ func (e *Engine) Start(ctx context.Context) error {
 	return nil
 }
 
+// openFIFO opens a FIFO read-write and non-blocking, so Go's poller manages it and Close can
+// interrupt a Write stuck on a full FIFO (a blocking descriptor would not be interrupted).
+func openFIFO(path string) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
 // Wait blocks until the encoder has exited and returns its error (nil after a clean Close).
 func (e *Engine) Wait() error {
 	<-e.encDone
@@ -162,9 +172,18 @@ func (e *Engine) Close() error {
 		d.kill()
 	}
 	e.decMu.Unlock()
-	e.wg.Wait()
-	e.vout.Close() // EOF for the encoder
+	// Writers normally drain at once. One can be stuck on a FIFO the encoder no longer reads
+	// (the encoder stops reading audio when video ends first), so close the FIFOs to free it;
+	// that is also the EOF the encoder needs to finish its Outputs.
+	drained := make(chan struct{})
+	go func() { e.wg.Wait(); close(drained) }()
+	select {
+	case <-drained:
+	case <-time.After(time.Second):
+	}
+	e.vout.Close()
 	e.aout.Close()
+	<-drained
 	select {
 	case <-e.encDone:
 	case <-time.After(10 * time.Second):

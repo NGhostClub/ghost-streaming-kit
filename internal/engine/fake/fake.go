@@ -14,6 +14,7 @@ type Engine struct {
 	enqueued []engine.Item
 	skips    int
 	overlay  engine.Overlay
+	status   engine.Status
 	events   chan engine.Event
 }
 
@@ -47,7 +48,18 @@ func (e *Engine) SetOverlay(_ context.Context, o engine.Overlay) error {
 	return nil
 }
 
-func (e *Engine) Status() engine.Status       { return engine.Status{} }
+func (e *Engine) Status() engine.Status {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.status
+}
+
+// SetStatus sets what Status reports.
+func (e *Engine) SetStatus(s engine.Status) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.status = s
+}
 func (e *Engine) Events() <-chan engine.Event { return e.events }
 
 // Emit delivers an event as the real engine would.

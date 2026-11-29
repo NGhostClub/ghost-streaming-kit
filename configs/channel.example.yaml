@@ -1,0 +1,18 @@
+# One file per Channel. ${NAME} is replaced from the environment, so keep secrets out of the file.
+channel: main
+archive: /mnt/archive            # Library paths are relative to this
+library: /var/lib/cinema/library.db
+state: /var/lib/cinema/main/state.db
+workdir: /var/lib/cinema/main/work
+output: srt://portal.example.com:9710?mode=caller&streamid=publish:main&passphrase=${SRT_PASSPHRASE}
+encode:                          # all optional, these are the defaults
+  width: 1920
+  height: 1080
+  fps: 30
+  video_kbps: 6000
+  preset: p4
+  audio_kbps: 160
+  sample_rate: 48000
+checkpoint_every: 5s
+playlist:                        # Library paths; run cmd/ingest first
+  - films/example.mkv
