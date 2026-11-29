@@ -1,0 +1,198 @@
+package runner
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"slices"
+
+	"github.com/NGhostClub/ghost-streaming-kit/internal/api"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/core"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/engine"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/library"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/store"
+)
+
+const activeKey = "active_playlist"
+
+var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$`)
+
+// Playlists keeps the Channel's named playlists in its state database and tells the running
+// Channel when the active one changes.
+type Playlists struct {
+	Store   *store.Store
+	Library *library.Library
+	Archive string
+	Channel *core.Channel
+	Log     *slog.Logger
+}
+
+var _ api.Playlists = (*Playlists)(nil)
+
+func (p *Playlists) Active(ctx context.Context) (string, error) {
+	var name string
+	_, err := p.Store.Get(ctx, activeKey, &name)
+	return name, err
+}
+
+func (p *Playlists) List(ctx context.Context) ([]api.PlaylistInfo, error) {
+	list, err := p.Store.ListPlaylists(ctx)
+	if err != nil {
+		return nil, err
+	}
+	active, err := p.Active(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]api.PlaylistInfo, 0, len(list))
+	for _, pl := range list {
+		out = append(out, api.PlaylistInfo{Name: pl.Name, Items: pl.Items, Active: pl.Name == active})
+	}
+	return out, nil
+}
+
+// Get returns the playlist's Items; ids that left the Library are skipped.
+func (p *Playlists) Get(ctx context.Context, name string) ([]engine.Item, error) {
+	ids, err := p.Store.GetPlaylist(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return p.items(ctx, ids), nil
+}
+
+func (p *Playlists) items(ctx context.Context, ids []string) []engine.Item {
+	items := make([]engine.Item, 0, len(ids))
+	for _, id := range ids {
+		it, err := p.Library.Get(ctx, id)
+		if err != nil {
+			p.Log.Warn("playlist item is gone from the Library", "item", id, "err", err)
+			continue
+		}
+		items = append(items, ItemFromLibrary(p.Archive, it))
+	}
+	return items
+}
+
+// refsToIDs resolves Library paths or ids; one that is unknown fails the whole request.
+func (p *Playlists) refsToIDs(ctx context.Context, refs []string) ([]string, error) {
+	ids := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		it, err := p.Library.ByPath(ctx, ref)
+		if err != nil {
+			it, err = p.Library.Get(ctx, ref)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", ref, err)
+		}
+		ids = append(ids, it.ID)
+	}
+	return ids, nil
+}
+
+func (p *Playlists) checkName(name string) error {
+	if !validName.MatchString(name) {
+		return api.ErrBadName
+	}
+	return nil
+}
+
+// Put creates the playlist or replaces its Items.
+func (p *Playlists) Put(ctx context.Context, name string, refs []string) error {
+	if err := p.checkName(name); err != nil {
+		return err
+	}
+	ids, err := p.refsToIDs(ctx, refs)
+	if err != nil {
+		return err
+	}
+	return p.save(ctx, name, ids)
+}
+
+func (p *Playlists) Add(ctx context.Context, name string, refs []string) error {
+	cur, err := p.Store.GetPlaylist(ctx, name)
+	if err != nil {
+		return err
+	}
+	ids, err := p.refsToIDs(ctx, refs)
+	if err != nil {
+		return err
+	}
+	return p.save(ctx, name, append(cur, ids...))
+}
+
+// Remove drops every occurrence of the given Items.
+func (p *Playlists) Remove(ctx context.Context, name string, refs []string) error {
+	cur, err := p.Store.GetPlaylist(ctx, name)
+	if err != nil {
+		return err
+	}
+	drop, err := p.refsToIDs(ctx, refs)
+	if err != nil {
+		return err
+	}
+	kept := slices.DeleteFunc(cur, func(id string) bool { return slices.Contains(drop, id) })
+	return p.save(ctx, name, kept)
+}
+
+// save stores the playlist and, when it is the active one, edits the running Channel.
+func (p *Playlists) save(ctx context.Context, name string, ids []string) error {
+	if err := p.Store.PutPlaylist(ctx, name, ids); err != nil {
+		return err
+	}
+	active, err := p.Active(ctx)
+	if err != nil || active != name {
+		return err
+	}
+	return p.Channel.ReplacePlaylist(ctx, p.items(ctx, ids))
+}
+
+func (p *Playlists) Delete(ctx context.Context, name string) error {
+	if active, err := p.Active(ctx); err != nil {
+		return err
+	} else if active == name {
+		return api.ErrActive
+	}
+	return p.Store.DeletePlaylist(ctx, name)
+}
+
+// Activate makes the playlist the one the Channel plays; it starts from the top once the
+// current Item ends.
+func (p *Playlists) Activate(ctx context.Context, name string) error {
+	ids, err := p.Store.GetPlaylist(ctx, name)
+	if err != nil {
+		return err
+	}
+	if err := p.Store.Put(ctx, activeKey, name); err != nil {
+		return err
+	}
+	return p.Channel.SetPlaylist(ctx, p.items(ctx, ids))
+}
+
+// Seed gives a new Channel its first playlist from the config file and returns the active
+// playlist's Items. An existing Channel keeps what its state database says.
+func (p *Playlists) Seed(ctx context.Context, configured []string) ([]engine.Item, error) {
+	active, err := p.Active(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if active == "" && len(configured) > 0 {
+		ids, err := p.refsToIDs(ctx, configured)
+		if err != nil {
+			return nil, fmt.Errorf("playlist in the config: %w (run ingest first)", err)
+		}
+		if err := p.Store.PutPlaylist(ctx, defaultName, ids); err != nil {
+			return nil, err
+		}
+		if err := p.Store.Put(ctx, activeKey, defaultName); err != nil {
+			return nil, err
+		}
+		active = defaultName
+	}
+	if active == "" {
+		return nil, nil
+	}
+	return p.Get(ctx, active)
+}
+
+const defaultName = "main"

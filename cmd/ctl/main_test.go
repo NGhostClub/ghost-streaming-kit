@@ -56,6 +56,13 @@ func TestCommandsMapToRequests(t *testing.T) {
 		{[]string{"playlist", "set", "a.mkv", "b.mkv"}, "", "PUT", "/playlist", `{"items":["a.mkv","b.mkv"]}`},
 		{[]string{"playlist", "set", "-"}, "a.mkv\n\n b.mkv \n", "PUT", "/playlist", `{"items":["a.mkv","b.mkv"]}`},
 		{[]string{"credits", "start"}, "", "POST", "/credits", `{"kind":"start"}`},
+		{[]string{"library", "show", "films/a b.mkv"}, "", "GET", "/library/item", ""},
+		{[]string{"playlists", "set", "night", "a.mkv", "b.mkv"}, "", "PUT", "/playlists/night", `{"items":["a.mkv","b.mkv"]}`},
+		{[]string{"playlists", "set", "Friday night", "-"}, "a.mkv\nb.mkv\n", "PUT", "/playlists/Friday night", `{"items":["a.mkv","b.mkv"]}`},
+		{[]string{"playlists", "add", "night", "c.mkv"}, "", "POST", "/playlists/night/items", `{"items":["c.mkv"]}`},
+		{[]string{"playlists", "remove", "night", "c.mkv"}, "", "POST", "/playlists/night/remove", `{"items":["c.mkv"]}`},
+		{[]string{"playlists", "delete", "night"}, "", "DELETE", "/playlists/night", ""},
+		{[]string{"playlists", "activate", "night"}, "", "POST", "/playlists/night/activate", ""},
 		{[]string{"token", "list"}, "", "GET", "/tokens", ""},
 		{[]string{"token", "create", "bot", "moderator"}, "", "POST", "/tokens", `{"name":"bot","role":"moderator"}`},
 		{[]string{"token", "revoke", "bot"}, "", "DELETE", "/tokens/bot", ""},
@@ -118,5 +125,43 @@ func TestExplicitURLBeatsSocketFromTheEnvironment(t *testing.T) {
 	calls, _, errOut, rc := ctlRun(t, 200, `{"ok":true}`, "", "skip")
 	if rc != 0 || len(calls) != 1 {
 		t.Fatalf("rc=%d calls=%d err=%s: the -url flag must win over $CINEMA_SOCKET", rc, len(calls), errOut)
+	}
+}
+
+func TestLibraryListingSendsTheFiltersAndPrintsATable(t *testing.T) {
+	var q string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q = r.URL.RawQuery
+		io.WriteString(w, `{"items":[{"path":"tv/a.mkv","duration_sec":1325,"flags":["legacy","vfr"]},{"path":"b.mkv","duration_sec":7325,"flags":[]}],"total":9}`)
+	}))
+	defer srv.Close()
+	var so, se bytes.Buffer
+	rc := run([]string{"-url", srv.URL, "library", "-q", "friends s01", "-flag", "legacy", "-limit", "2", "-offset", "4"}, strings.NewReader(""), &so, &se)
+	if rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, se.String())
+	}
+	for _, want := range []string{"q=friends+s01", "flag=legacy", "limit=2", "offset=4"} {
+		if !strings.Contains(q, want) {
+			t.Errorf("query %q lacks %s", q, want)
+		}
+	}
+	for _, want := range []string{"0:22:05  tv/a.mkv  [legacy,vfr]", "2:02:05  b.mkv\n", "2 of 9"} {
+		if !strings.Contains(so.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, so.String())
+		}
+	}
+	if rc := run([]string{"-url", srv.URL, "library", "stray"}, strings.NewReader(""), &so, &se); rc != 1 {
+		t.Fatalf("stray argument: rc=%d", rc)
+	}
+}
+
+func TestPlaylistsListAndShow(t *testing.T) {
+	_, out, _, _ := ctlRun(t, 200, `{"playlists":[{"name":"main","items":3,"active":true},{"name":"night","items":0,"active":false}]}`, "", "playlists")
+	if out != "* main (3 items)\n  night (0 items)\n" {
+		t.Fatalf("list = %q", out)
+	}
+	_, out, _, _ = ctlRun(t, 200, `{"name":"main","active":true,"items":[{"title":"A","duration_sec":65},{"title":"B","duration_sec":3600}]}`, "", "playlists", "show", "main")
+	if !strings.HasPrefix(out, "main (active)\n") || !strings.Contains(out, "   1   0:01:05  A\n") || !strings.Contains(out, "   2   1:00:00  B\n") {
+		t.Fatalf("show = %q", out)
 	}
 }

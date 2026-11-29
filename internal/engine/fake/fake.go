@@ -82,3 +82,10 @@ func (e *Engine) Skips() int {
 	defer e.mu.Unlock()
 	return e.skips
 }
+
+// Overlay is the last text set.
+func (e *Engine) Overlay() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.overlay.Text
+}

@@ -18,6 +18,7 @@ import (
 	"github.com/NGhostClub/ghost-streaming-kit/internal/engine"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/engine/fake"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/library"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/runner"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/store"
 )
 
@@ -58,23 +59,21 @@ func newRig(t *testing.T, matrix api.Matrix, playlist ...string) *rig {
 		}
 		return engine.Item{ID: it.ID, Title: it.Title, Duration: time.Duration(it.Duration * float64(time.Second))}, err
 	}
-	var pl []engine.Item
-	for _, p := range playlist {
-		it, err := resolve(ctx, p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pl = append(pl, it)
+	plays := &runner.Playlists{Store: st, Library: lib, Archive: "/arc"}
+	pl, err := plays.Seed(ctx, playlist)
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	eng := fake.New()
 	ch := core.New(core.Config{Playlist: pl}, eng, clock.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)))
+	plays.Channel = ch
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- ch.Run(runCtx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	srv := api.New(api.Options{Channel: ch, Library: lib, Tokens: st, Resolve: resolve, Matrix: matrix})
+	srv := api.New(api.Options{Channel: ch, Library: lib, Catalog: lib, Playlists: plays, Tokens: st, Resolve: resolve, Matrix: matrix})
 	r := &rig{t: t, eng: eng, lib: lib, st: st}
 	r.local = httptest.NewServer(srv.Handler(api.LocalSocket()))
 	r.remote = httptest.NewServer(srv.Handler(api.BearerToken(api.TokensFromStore(st))))
@@ -221,10 +220,10 @@ func TestEnqueueByPathAndById(t *testing.T) {
 	}
 }
 
-func TestPlaylistReadAndReplace(t *testing.T) {
+func TestActivePlaylistReadAndReplace(t *testing.T) {
 	r := newRig(t, nil, "a.mkv")
 	_, out := call(t, r.local, "GET", "/playlist", "", nil)
-	if items := out["items"].([]any); len(items) != 1 {
+	if items := out["items"].([]any); len(items) != 1 || out["name"] != "main" {
 		t.Fatalf("playlist = %v", out)
 	}
 	code, out := call(t, r.local, "PUT", "/playlist", "", map[string]any{"items": []string{"b.mkv", "c.mkv"}})
@@ -232,12 +231,108 @@ func TestPlaylistReadAndReplace(t *testing.T) {
 		t.Fatalf("put = %d %v", code, out)
 	}
 	_, out = call(t, r.local, "GET", "/playlist", "", nil)
-	first := out["items"].([]any)[0].(map[string]any)
-	if first["id"] != library.ItemID("b.mkv") {
+	if first := out["items"].([]any)[0].(map[string]any); first["id"] != library.ItemID("b.mkv") {
 		t.Fatalf("playlist after put = %v", out)
 	}
 	if code, _ := call(t, r.local, "PUT", "/playlist", "", map[string]any{"items": []string{"nope.mkv"}}); code != http.StatusNotFound {
 		t.Fatalf("unknown item = %d, want 404", code)
+	}
+}
+
+func TestPutPlaylistWithoutAnActiveOneCreatesMain(t *testing.T) {
+	r := newRig(t, nil)
+	if code, _ := call(t, r.local, "PUT", "/playlist", "", map[string]any{"items": []string{"a.mkv"}}); code != http.StatusOK {
+		t.Fatalf("put = %d", code)
+	}
+	_, out := call(t, r.local, "GET", "/playlists", "", nil)
+	pls := out["playlists"].([]any)
+	if len(pls) != 1 || pls[0].(map[string]any)["name"] != "main" || pls[0].(map[string]any)["active"] != true {
+		t.Fatalf("playlists = %v", out)
+	}
+}
+
+func TestLibrarySearchAndItem(t *testing.T) {
+	r := newRig(t, nil)
+	it := library.Item{Path: "tv/Show/S01E01.mkv", Title: "Show S01E01", Duration: 1300, Container: "matroska", VideoCodec: "h264",
+		Width: 1920, Height: 1080, FPS: 24, Flags: []string{library.FlagHDR}}
+	if err := r.lib.Upsert(context.Background(), it); err != nil {
+		t.Fatal(err)
+	}
+
+	_, out := call(t, r.local, "GET", "/library?q=show", "", nil)
+	items := out["items"].([]any)
+	if len(items) != 1 || out["total"].(float64) != 1 {
+		t.Fatalf("search = %v", out)
+	}
+	if first := items[0].(map[string]any); first["path"] != "tv/Show/S01E01.mkv" || first["flags"].([]any)[0] != "hdr" {
+		t.Fatalf("item = %v", first)
+	}
+	if _, out = call(t, r.local, "GET", "/library?flag=hdr", "", nil); out["total"].(float64) != 1 {
+		t.Fatalf("flag search = %v", out)
+	}
+	_, out = call(t, r.local, "GET", "/library?limit=1&offset=1", "", nil)
+	if out["total"].(float64) != 4 || len(out["items"].([]any)) != 1 {
+		t.Fatalf("page = %v", out)
+	}
+	if code, _ := call(t, r.local, "GET", "/library?limit=x", "", nil); code != http.StatusBadRequest {
+		t.Fatalf("bad limit = %d, want 400", code)
+	}
+
+	code, out := call(t, r.local, "GET", "/library/item?ref=tv/Show/S01E01.mkv", "", nil)
+	if code != http.StatusOK || out["video_codec"] != "h264" || out["width"].(float64) != 1920 {
+		t.Fatalf("item = %d %v", code, out)
+	}
+	if code, _ := call(t, r.local, "GET", "/library/item?ref=nope", "", nil); code != http.StatusNotFound {
+		t.Fatalf("unknown item = %d, want 404", code)
+	}
+}
+
+func TestNamedPlaylistsOverHTTP(t *testing.T) {
+	r := newRig(t, nil, "a.mkv")
+	if code, out := call(t, r.local, "PUT", "/playlists/night", "", map[string]any{"items": []string{"b.mkv", "c.mkv"}}); code != http.StatusOK || out["active"] != false {
+		t.Fatalf("create = %d %v", code, out)
+	}
+	if code, out := call(t, r.local, "POST", "/playlists/night/items", "", map[string]any{"items": []string{"a.mkv"}}); code != http.StatusOK || len(out["items"].([]any)) != 3 {
+		t.Fatalf("add = %d %v", code, out)
+	}
+	if code, out := call(t, r.local, "POST", "/playlists/night/remove", "", map[string]any{"items": []string{"b.mkv"}}); code != http.StatusOK || len(out["items"].([]any)) != 2 {
+		t.Fatalf("remove = %d %v", code, out)
+	}
+	if code, out := call(t, r.local, "POST", "/playlists/night/activate", "", nil); code != http.StatusOK || out["active"] != true {
+		t.Fatalf("activate = %d %v", code, out)
+	}
+	_, out := call(t, r.local, "GET", "/playlists", "", nil)
+	if len(out["playlists"].([]any)) != 2 {
+		t.Fatalf("list = %v", out)
+	}
+
+	for _, tc := range []struct {
+		method, path string
+		body         any
+		want         int
+	}{
+		{"GET", "/playlists/nope", nil, http.StatusNotFound},
+		{"POST", "/playlists/nope/activate", nil, http.StatusNotFound},
+		{"POST", "/playlists/nope/items", map[string]any{"items": []string{"a.mkv"}}, http.StatusNotFound},
+		{"PUT", "/playlists/x", map[string]any{"items": []string{"nope.mkv"}}, http.StatusNotFound},
+		{"PUT", "/playlists/-bad", map[string]any{"items": []string{}}, http.StatusBadRequest},
+		{"DELETE", "/playlists/night", nil, http.StatusConflict},
+		{"DELETE", "/playlists/main", nil, http.StatusOK},
+		{"DELETE", "/playlists/main", nil, http.StatusNotFound},
+	} {
+		if code, out := call(t, r.local, tc.method, tc.path, "", tc.body); code != tc.want {
+			t.Errorf("%s %s = %d %v, want %d", tc.method, tc.path, code, out, tc.want)
+		}
+	}
+}
+
+func TestViewersCannotBrowseTheLibraryOrChangePlaylists(t *testing.T) {
+	r := newRig(t, nil)
+	viewer := r.token("viewer")
+	for _, path := range []string{"/library", "/playlists"} {
+		if code, _ := call(t, r.remote, "GET", path, viewer, nil); code != http.StatusForbidden {
+			t.Errorf("viewer GET %s = %d, want 403", path, code)
+		}
 	}
 }
 

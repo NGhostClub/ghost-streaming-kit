@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/NGhostClub/ghost-streaming-kit/internal/core"
@@ -30,6 +31,36 @@ type Credits interface {
 	SetCredits(ctx context.Context, id string, segs []library.Segment) error
 }
 
+var (
+	ErrBadName = errors.New("playlist names are 1-64 characters: letters, digits, space, '_', '.', '-'")
+	ErrActive  = errors.New("that playlist is active; activate another one first")
+)
+
+type PlaylistInfo struct {
+	Name   string
+	Items  int
+	Active bool
+}
+
+// Playlists are the Channel's named playlists; one of them is active.
+type Playlists interface {
+	List(ctx context.Context) ([]PlaylistInfo, error)
+	Get(ctx context.Context, name string) ([]engine.Item, error)
+	Put(ctx context.Context, name string, refs []string) error
+	Add(ctx context.Context, name string, refs []string) error
+	Remove(ctx context.Context, name string, refs []string) error
+	Delete(ctx context.Context, name string) error
+	Activate(ctx context.Context, name string) error
+	Active(ctx context.Context) (string, error)
+}
+
+// Catalog is read access to the Library.
+type Catalog interface {
+	Search(ctx context.Context, q library.Query) ([]library.Item, int, error)
+	Get(ctx context.Context, id string) (library.Item, error)
+	ByPath(ctx context.Context, path string) (library.Item, error)
+}
+
 type Tokens interface {
 	CreateToken(ctx context.Context, name, role string) (string, error)
 	ListTokens(ctx context.Context) ([]store.Token, error)
@@ -40,12 +71,14 @@ type Tokens interface {
 type Resolver func(ctx context.Context, ref string) (engine.Item, error)
 
 type Options struct {
-	Channel Channel
-	Library Credits
-	Tokens  Tokens
-	Resolve Resolver
-	Matrix  Matrix // nil means DefaultMatrix
-	Logger  *slog.Logger
+	Channel   Channel
+	Library   Credits
+	Catalog   Catalog
+	Playlists Playlists
+	Tokens    Tokens
+	Resolve   Resolver
+	Matrix    Matrix // nil means DefaultMatrix
+	Logger    *slog.Logger
 }
 
 type Server struct {
@@ -87,6 +120,15 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 	route("POST /queue", CmdEnqueue, s.enqueue)
 	route("GET /playlist", CmdPlaylist, s.getPlaylist)
 	route("PUT /playlist", CmdPlaylist, s.putPlaylist)
+	route("GET /library", CmdPlaylist, s.library)
+	route("GET /library/item", CmdPlaylist, s.libraryItem)
+	route("GET /playlists", CmdPlaylist, s.listPlaylists)
+	route("GET /playlists/{name}", CmdPlaylist, s.showPlaylist)
+	route("PUT /playlists/{name}", CmdPlaylist, s.changePlaylist(func(pl Playlists) func(context.Context, string, []string) error { return pl.Put }))
+	route("POST /playlists/{name}/items", CmdPlaylist, s.changePlaylist(func(pl Playlists) func(context.Context, string, []string) error { return pl.Add }))
+	route("POST /playlists/{name}/remove", CmdPlaylist, s.changePlaylist(func(pl Playlists) func(context.Context, string, []string) error { return pl.Remove }))
+	route("DELETE /playlists/{name}", CmdPlaylist, s.deletePlaylist)
+	route("POST /playlists/{name}/activate", CmdPlaylist, s.activatePlaylist)
 	route("POST /credits", CmdCredits, s.credits)
 	route("GET /tokens", CmdTokens, s.listTokens)
 	route("POST /tokens", CmdTokens, s.createToken)
@@ -154,8 +196,12 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, core.ErrNotPlaying):
 		writeError(w, http.StatusConflict, err.Error())
-	case errors.Is(err, library.ErrNotFound):
+	case errors.Is(err, library.ErrNotFound), errors.Is(err, store.ErrNoPlaylist):
 		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, ErrBadName):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ErrActive):
+		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, core.ErrStopped):
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 	default:
@@ -219,14 +265,24 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, p Principal) {
 	writeJSON(w, http.StatusOK, toItem(it))
 }
 
+// getPlaylist and putPlaylist work on the active playlist.
 func (s *Server) getPlaylist(w http.ResponseWriter, r *http.Request, _ Principal) {
-	items, err := s.Channel.Playlist(r.Context())
+	name, err := s.Playlists.Active(r.Context())
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": toItems(items)})
+	items := []engine.Item{}
+	if name != "" {
+		if items, err = s.Playlists.Get(r.Context(), name); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "items": toItems(items)})
 }
+
+const defaultPlaylist = "main"
 
 func (s *Server) putPlaylist(w http.ResponseWriter, r *http.Request, p Principal) {
 	var body struct {
@@ -235,21 +291,169 @@ func (s *Server) putPlaylist(w http.ResponseWriter, r *http.Request, p Principal
 	if !decode(w, r, &body) {
 		return
 	}
-	items := make([]engine.Item, 0, len(body.Items))
-	for _, ref := range body.Items {
-		it, err := s.Resolve(r.Context(), ref)
-		if err != nil {
-			writeError(w, http.StatusNotFound, fmt.Sprintf("%s: %v", ref, err))
-			return
-		}
-		items = append(items, it)
+	name, err := s.Playlists.Active(r.Context())
+	if err == nil && name == "" {
+		name = defaultPlaylist
 	}
-	if err := s.Channel.SetPlaylist(r.Context(), items); err != nil {
+	if err == nil {
+		err = s.Playlists.Put(r.Context(), name, body.Items)
+	}
+	if err == nil {
+		err = s.Playlists.Activate(r.Context(), name)
+	}
+	if err != nil {
 		fail(w, err)
 		return
 	}
-	s.Logger.Info("playlist set", "by", p.Name, "items", len(items))
-	writeJSON(w, http.StatusOK, map[string]any{"items": toItems(items)})
+	s.Logger.Info("playlist set", "by", p.Name, "playlist", name, "items", len(body.Items))
+	s.showNamed(w, r, name)
+}
+
+type libraryItemJSON struct {
+	itemJSON
+	Path       string               `json:"path"`
+	Container  string               `json:"container"`
+	VideoCodec string               `json:"video_codec"`
+	Width      int                  `json:"width"`
+	Height     int                  `json:"height"`
+	FPS        float64              `json:"fps"`
+	Audio      []library.AudioTrack `json:"audio"`
+	Subtitles  []library.Subtitle   `json:"subtitles"`
+	Flags      []string             `json:"flags"`
+	Credits    []library.Segment    `json:"credits"`
+	GainDB     *float64             `json:"gain_db,omitempty"`
+}
+
+func toLibraryItem(it library.Item) libraryItemJSON {
+	return libraryItemJSON{
+		itemJSON: itemJSON{ID: it.ID, Title: it.Title, DurationSec: it.Duration},
+		Path:     it.Path, Container: it.Container, VideoCodec: it.VideoCodec, Width: it.Width, Height: it.Height,
+		FPS: it.FPS, Audio: nonNil(it.Audio), Subtitles: nonNil(it.Subtitles), Flags: nonNil(it.Flags),
+		Credits: nonNil(it.Credits), GainDB: it.GainDB,
+	}
+}
+
+func nonNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
+func (s *Server) library(w http.ResponseWriter, r *http.Request, _ Principal) {
+	q := library.Query{Text: r.URL.Query().Get("q"), Flag: r.URL.Query().Get("flag")}
+	var err error
+	if q.Limit, err = intParam(r, "limit"); err == nil {
+		q.Offset, err = intParam(r, "offset")
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	items, total, err := s.Catalog.Search(r.Context(), q)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	out := make([]libraryItemJSON, 0, len(items))
+	for _, it := range items {
+		out = append(out, toLibraryItem(it))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out, "total": total})
+}
+
+func intParam(r *http.Request, name string) (int, error) {
+	v := r.URL.Query().Get(name)
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative number", name)
+	}
+	return n, nil
+}
+
+func (s *Server) libraryItem(w http.ResponseWriter, r *http.Request, _ Principal) {
+	ref := r.URL.Query().Get("ref")
+	it, err := s.Catalog.ByPath(r.Context(), ref)
+	if err != nil {
+		it, err = s.Catalog.Get(r.Context(), ref)
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toLibraryItem(it))
+}
+
+func (s *Server) listPlaylists(w http.ResponseWriter, r *http.Request, _ Principal) {
+	list, err := s.Playlists.List(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	type pj struct {
+		Name   string `json:"name"`
+		Items  int    `json:"items"`
+		Active bool   `json:"active"`
+	}
+	out := make([]pj, 0, len(list))
+	for _, p := range list {
+		out = append(out, pj{p.Name, p.Items, p.Active})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"playlists": out})
+}
+
+func (s *Server) showNamed(w http.ResponseWriter, r *http.Request, name string) {
+	items, err := s.Playlists.Get(r.Context(), name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	active, _ := s.Playlists.Active(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "active": name == active, "items": toItems(items)})
+}
+
+func (s *Server) showPlaylist(w http.ResponseWriter, r *http.Request, _ Principal) {
+	s.showNamed(w, r, r.PathValue("name"))
+}
+
+// changePlaylist builds the handler of a Command that takes {"items": [refs]}.
+func (s *Server) changePlaylist(op func(Playlists) func(context.Context, string, []string) error) func(http.ResponseWriter, *http.Request, Principal) {
+	return func(w http.ResponseWriter, r *http.Request, p Principal) {
+		var body struct {
+			Items []string `json:"items"`
+		}
+		if !decode(w, r, &body) {
+			return
+		}
+		name := r.PathValue("name")
+		if err := op(s.Playlists)(r.Context(), name, body.Items); err != nil {
+			fail(w, err)
+			return
+		}
+		s.Logger.Info("playlist changed", "by", p.Name, "playlist", name, "method", r.Method, "path", r.URL.Path)
+		s.showNamed(w, r, name)
+	}
+}
+
+func (s *Server) deletePlaylist(w http.ResponseWriter, r *http.Request, p Principal) {
+	if err := s.Playlists.Delete(r.Context(), r.PathValue("name")); err != nil {
+		fail(w, err)
+		return
+	}
+	s.Logger.Info("playlist deleted", "by", p.Name, "playlist", r.PathValue("name"))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) activatePlaylist(w http.ResponseWriter, r *http.Request, p Principal) {
+	if err := s.Playlists.Activate(r.Context(), r.PathValue("name")); err != nil {
+		fail(w, err)
+		return
+	}
+	s.Logger.Info("playlist activated", "by", p.Name, "playlist", r.PathValue("name"))
+	s.showNamed(w, r, r.PathValue("name"))
 }
 
 // credits records a credits boundary at the current position of the playing Item.

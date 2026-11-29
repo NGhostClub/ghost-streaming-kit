@@ -5,7 +5,6 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -54,21 +53,6 @@ func openLib(t *testing.T) *library.Library {
 	return lib
 }
 
-func TestResolvePlaylistNamesEveryMissingPath(t *testing.T) {
-	lib, ctx := openLib(t), context.Background()
-	if err := lib.Upsert(ctx, library.Item{Path: "a.mkv", Title: "a", Duration: 10}); err != nil {
-		t.Fatal(err)
-	}
-	items, err := resolvePlaylist(ctx, lib, "/arc", []string{"a.mkv"})
-	if err != nil || len(items) != 1 || items[0].Path != "/arc/a.mkv" {
-		t.Fatalf("items=%+v err=%v", items, err)
-	}
-	_, err = resolvePlaylist(ctx, lib, "/arc", []string{"a.mkv", "nope1.mkv", "nope2.mkv"})
-	if err == nil || !strings.Contains(err.Error(), "nope1.mkv, nope2.mkv") {
-		t.Fatalf("err = %v, want both missing paths named", err)
-	}
-}
-
 func TestCheckpointsRoundTripAndDropItemsGoneFromTheLibrary(t *testing.T) {
 	lib, ctx := openLib(t), context.Background()
 	for _, p := range []string{"a.mkv", "b.mkv"} {
@@ -106,23 +90,5 @@ func TestCheckpointsRoundTripAndDropItemsGoneFromTheLibrary(t *testing.T) {
 	}
 	if len(cp.Queue) != 1 || cp.Queue[0].Path != "/arc/b.mkv" {
 		t.Fatalf("queue = %+v, want only b (the other id is gone)", cp.Queue)
-	}
-	if cp.Playlist != nil {
-		t.Fatalf("playlist = %+v, want nil (never changed at runtime)", cp.Playlist)
-	}
-
-	// a Playlist changed at runtime is saved whole, ids that vanished are dropped
-	if err := cps.Save(ctx, core.Checkpoint{Playlist: []engine.Item{{ID: b}, {ID: "gone"}, {ID: a}}}); err != nil {
-		t.Fatal(err)
-	}
-	cp, _, _ = cps.Load(ctx)
-	if len(cp.Playlist) != 2 || cp.Playlist[0].Path != "/arc/b.mkv" || cp.Playlist[1].Path != "/arc/a.mkv" {
-		t.Fatalf("playlist = %+v, want b then a", cp.Playlist)
-	}
-	if err := cps.Save(ctx, core.Checkpoint{Playlist: []engine.Item{}}); err != nil {
-		t.Fatal(err)
-	}
-	if cp, _, _ = cps.Load(ctx); cp.Playlist == nil || len(cp.Playlist) != 0 {
-		t.Fatalf("an emptied playlist must stay empty (not fall back to the config): %+v", cp.Playlist)
 	}
 }

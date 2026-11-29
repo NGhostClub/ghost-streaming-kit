@@ -25,6 +25,13 @@ Order follows risk and dependency. Each milestone ends with tests and one commit
 - Done: on the homelab `ctl` drives a running runner over the socket (queue, skip, playlist set, credits start/end written into the Library, events), a moderator token works over `127.0.0.1` but gets 403 for tokens, and no/bad/revoked tokens get 401; SIGTERM exits 0 and removes the socket.
 - Not here: `flags` (they belong to the voting settings in M5); the role of the Portal and any remote access (see PORTAL.md).
 
+## M4b Library browsing and named playlists
+- Library `Search` (text over path and title, one flag, paging); Channel state keeps named playlists (`playlists`, `playlist_items`) and the active one (`active_playlist`). `Playlists` service in `internal/runner` edits them and tells the running Channel: an edit of the active playlist keeps the place (`core.ReplacePlaylist`: the held next Item stays next when it is still there), activating another one plays it from the top after the current Item (`core.SetPlaylist`). The config `playlist:` only seeds a new Channel as `main`.
+- API (admin and moderator): `GET /library?q=&flag=&limit=&offset=`, `GET /library/item?ref=`, `GET /playlists`, `GET|PUT|DELETE /playlists/{name}`, `POST /playlists/{name}/items|remove|activate`; `GET|PUT /playlist` now act on the active playlist. `ctl library`, `ctl library show`, `ctl playlists [show|set|add|remove|delete|activate]`.
+- Overlay: `internal/overlay.NowPlaying` (one line: title, position / length, next) is set on every event and once a second through `core.Config.Overlay`; empty while the Slate is up.
+- Done: on the homelab, browse and filter the Library, create/extend/activate playlists with the 409 and 404 cases, the active playlist and the playing Item survive a restart, and a frame of the output shows "b | 0:06 / 0:20 | next: c".
+- Not here: Playlist of Playlists (groups) and Playlist Vote, which belong to M5; editing titles; playlists from queries (e.g. "all items matching X").
+
 ## M5 Voting and Credits Skip
 - `internal/voting`: Voting Mode interface; Skip Vote with Skip Chance, Next Vote, Playlist Vote; flags hot-pluggable; clock-driven windows; vote results as Overlay text; Credits Skip command.
 - Done: tests on the fake clock cover windows, chance decay and recovery, tie-break, early close.

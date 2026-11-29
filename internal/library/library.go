@@ -217,3 +217,52 @@ func scan(r scanner) (Item, error) {
 	}
 	return it, nil
 }
+
+// Query filters the Library; zero fields match everything.
+type Query struct {
+	Text   string // case-insensitive, matched against path and title
+	Flag   string // one of the Flag constants
+	Limit  int    // 0 means 50
+	Offset int
+}
+
+// Search returns one page of matches ordered by path, and how many items match in all.
+func (l *Library) Search(ctx context.Context, q Query) ([]Item, int, error) {
+	if q.Limit <= 0 {
+		q.Limit = 50
+	}
+	where, args := "1=1", []any{}
+	if q.Text != "" {
+		where += ` AND (LOWER(path) LIKE ? ESCAPE '\' OR LOWER(title) LIKE ? ESCAPE '\')`
+		pat := "%" + likeEscape(strings.ToLower(q.Text)) + "%"
+		args = append(args, pat, pat)
+	}
+	if q.Flag != "" {
+		// flags is a comma-separated list: match the whole word
+		where += ` AND (',' || flags || ',') LIKE ? ESCAPE '\'`
+		args = append(args, "%,"+likeEscape(q.Flag)+",%")
+	}
+	var total int
+	if err := l.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE `+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := l.db.QueryContext(ctx, `SELECT `+columns+` FROM items WHERE `+where+` ORDER BY path LIMIT ? OFFSET ?`,
+		append(args, q.Limit, q.Offset)...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out []Item
+	for rows.Next() {
+		it, err := scan(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, it)
+	}
+	return out, total, rows.Err()
+}
+
+func likeEscape(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}

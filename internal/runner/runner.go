@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/NGhostClub/ghost-streaming-kit/internal/api"
@@ -20,6 +19,7 @@ import (
 	"github.com/NGhostClub/ghost-streaming-kit/internal/engine"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/engine/ffmpeg"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/library"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/overlay"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/store"
 )
 
@@ -45,27 +45,6 @@ func ItemFromLibrary(archive string, it library.Item) engine.Item {
 		}
 	}
 	return out
-}
-
-// resolvePlaylist maps Library paths to Items; it names every path that is not in the Library.
-func resolvePlaylist(ctx context.Context, lib *library.Library, archive string, paths []string) ([]engine.Item, error) {
-	var items []engine.Item
-	var missing []string
-	for _, p := range paths {
-		it, err := lib.ByPath(ctx, p)
-		if errors.Is(err, library.ErrNotFound) {
-			missing = append(missing, p)
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, ItemFromLibrary(archive, it))
-	}
-	if len(missing) > 0 {
-		return nil, fmt.Errorf("not in the Library (run ingest): %s", strings.Join(missing, ", "))
-	}
-	return items, nil
 }
 
 func encodeFrom(c config.Encode) ffmpeg.Encode {
@@ -99,7 +78,8 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	}
 	defer st.Close()
 
-	playlist, err := resolvePlaylist(ctx, lib, cfg.Archive, cfg.Playlist)
+	plays := &Playlists{Store: st, Library: lib, Archive: cfg.Archive, Log: log}
+	playlist, err := plays.Seed(ctx, cfg.Playlist)
 	if err != nil {
 		return err
 	}
@@ -143,9 +123,12 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		Playlist:        playlist,
 		Checkpoint:      &checkpoints{store: st, resolve: resolve, log: log},
 		CheckpointEvery: cfg.CheckpointEvery,
+		Overlay:         overlay.NowPlaying,
 		Logger:          log,
 	}, eng, clock.Real{})
-	apiSrv := api.New(api.Options{Channel: ch, Library: lib, Tokens: st, Resolve: resolveRef, Matrix: matrix, Logger: log})
+	plays.Channel = ch
+	apiSrv := api.New(api.Options{Channel: ch, Library: lib, Catalog: lib, Playlists: plays, Tokens: st,
+		Resolve: resolveRef, Matrix: matrix, Logger: log})
 	stopAPI, err := serveAPI(cfg, apiSrv, st, log)
 	if err != nil {
 		cancel(err)

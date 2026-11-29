@@ -116,3 +116,51 @@ func TestAllSortedByPath(t *testing.T) {
 		t.Fatalf("paths = %v, want %v", got, want)
 	}
 }
+
+func TestSearchByTextFlagAndPage(t *testing.T) {
+	lib, ctx := open(t), context.Background()
+	for _, c := range []struct {
+		path, title string
+		flags       []string
+	}{
+		{"tv/Friends/S01E01.mkv", "Friends S01E01", nil},
+		{"tv/Friends/S01E02.mkv", "Friends S01E02", []string{library.FlagLegacy}},
+		{"films/Alien.mkv", "Alien", []string{library.FlagHDR, library.FlagVFR}},
+		{"films/100%_sure.mkv", "100%_sure", nil},
+	} {
+		it := sample()
+		it.Path, it.Title, it.Flags = c.path, c.title, c.flags
+		if err := lib.Upsert(ctx, it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paths := func(q library.Query) (got []string, total int) {
+		items, total, err := lib.Search(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, it := range items {
+			got = append(got, it.Path)
+		}
+		return got, total
+	}
+
+	if got, total := paths(library.Query{Text: "FRIENDS"}); total != 2 || len(got) != 2 {
+		t.Fatalf("text search = %v (%d), want both Friends episodes", got, total)
+	}
+	if got, _ := paths(library.Query{Flag: library.FlagHDR}); len(got) != 1 || got[0] != "films/Alien.mkv" {
+		t.Fatalf("flag hdr = %v", got)
+	}
+	if got, _ := paths(library.Query{Flag: "legacy", Text: "s01e02"}); len(got) != 1 {
+		t.Fatalf("flag + text = %v", got)
+	}
+	if got, _ := paths(library.Query{Flag: "leg"}); len(got) != 0 {
+		t.Fatalf("a flag matches whole words only, got %v", got)
+	}
+	if got, _ := paths(library.Query{Text: "100%_"}); len(got) != 1 {
+		t.Fatalf("LIKE wildcards in the text must be literal, got %v", got)
+	}
+	if got, total := paths(library.Query{Limit: 2, Offset: 1}); total != 4 || len(got) != 2 || got[0] != "films/Alien.mkv" {
+		t.Fatalf("page = %v of %d, want 2 items from the second", got, total)
+	}
+}

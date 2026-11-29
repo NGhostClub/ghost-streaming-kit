@@ -458,11 +458,70 @@ func TestStatusShowsQueueAndPosition(t *testing.T) {
 	}
 }
 
-func TestResumeRestoresARuntimePlaylist(t *testing.T) {
-	mem := &memCheckpoint{cp: &core.Checkpoint{Playlist: []engine.Item{item("x"), item("y")}, PlaylistPos: 1}}
-	h := startWith(t, mem, item("a"))
-	h.eventually("starting", func(s core.Status) bool { return s.State == core.Starting })
-	if got := ids(h.eng.Loaded()); len(got) != 1 || got[0] != "y" {
-		t.Fatalf("loaded = %v, want y (position 1 of the saved playlist)", got)
+func TestReplacePlaylistKeepsTheHeldItemAndContinuesAfterIt(t *testing.T) {
+	h := start(t, item("a"), item("b"), item("c"))
+	h.started("a")
+	h.eventually("next b", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "b" })
+
+	// items are added around the held one: it stays next, the Playlist goes on after it
+	if err := h.ch.ReplacePlaylist(h.ctx, []engine.Item{item("z"), item("a"), item("b"), item("y"), item("c")}); err != nil {
+		t.Fatal(err)
 	}
+	h.eng.Emit(engine.Event{Kind: engine.ItemEnded, Item: item("a")})
+	h.started("b")
+	h.eventually("next y", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "y" })
+}
+
+func TestReplacePlaylistWithoutTheHeldItemHandsOverAReplacement(t *testing.T) {
+	h := start(t, item("a"), item("b"), item("c"))
+	h.started("a")
+	h.eventually("next b", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "b" })
+
+	if err := h.ch.ReplacePlaylist(h.ctx, []engine.Item{item("a"), item("c")}); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("next c", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "c" })
+	if got := ids(h.eng.Enqueued()); got[len(got)-1] != "c" {
+		t.Fatalf("enqueued = %v, want the engine told about c", got)
+	}
+}
+
+func TestReplacePlaylistToEmptyLeavesNothingNext(t *testing.T) {
+	h := start(t, item("a"), item("b"))
+	h.started("a")
+	if err := h.ch.ReplacePlaylist(h.ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("no next", func(s core.Status) bool { return s.Next == nil })
+	if err := h.ch.ReplacePlaylist(h.ctx, []engine.Item{item("n")}); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("next n", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "n" })
+}
+
+func TestOverlayFollowsStatusAndOnlyChangesWhenTheTextDoes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	eng := fake.New()
+	clk := clock.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	ch := core.New(core.Config{
+		Playlist: []engine.Item{item("a")},
+		Overlay: func(s core.Status) string {
+			if s.Current == nil {
+				return "slate"
+			}
+			return s.Current.Title + " @" + s.Position.String()
+		},
+	}, eng, clk)
+	done := make(chan error, 1)
+	go func() { done <- ch.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	h := &harness{t: t, ch: ch, eng: eng, clk: clk, ctx: ctx}
+
+	waitFor(t, func() bool { return eng.Overlay() == "slate" })
+	h.started("a")
+	waitFor(t, func() bool { return eng.Overlay() == "a @0s" })
+
+	eng.SetStatus(engine.Status{Position: 7 * time.Second})
+	clk.Advance(time.Second) // the next overlay tick picks the position up
+	waitFor(t, func() bool { return eng.Overlay() == "a @7s" })
 }

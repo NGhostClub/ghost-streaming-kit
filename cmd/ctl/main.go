@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"strings"
 )
@@ -25,8 +26,17 @@ const usage = `usage: ctl [-socket PATH | -url URL -token TOKEN] <command>
   skip                        skip the current item
   queue                       show the queue
   queue add <item>            queue a Library path or id
-  playlist                    show the playlist
-  playlist set <item>...      replace the playlist ("-" reads one item per line from stdin)
+  playlist                    show the active playlist
+  playlist set <item>...      replace the active playlist ("-" reads one item per line from stdin)
+  library [-q TEXT] [-flag legacy|hdr|interlaced|vfr] [-limit N] [-offset N]   browse the Library
+  library show <item>         everything known about an item
+  playlists                   list the named playlists (* marks the active one)
+  playlists show <name>
+  playlists set <name> <item>...    create or replace ("-" reads items from stdin)
+  playlists add <name> <item>...
+  playlists remove <name> <item>...
+  playlists delete <name>
+  playlists activate <name>   play it from the top once the current item ends
   credits start|end           mark credits at the current position of the playing item
   events                      follow events until interrupted
   token list                  list API tokens (unix socket only)
@@ -95,20 +105,15 @@ func (c *client) dispatch(args []string, stdin io.Reader) error {
 	case cmd == "playlist" && len(rest) == 0:
 		return c.call("GET", "/playlist", nil)
 	case cmd == "playlist" && len(rest) >= 2 && rest[0] == "set":
-		items := rest[1:]
-		if len(items) == 1 && items[0] == "-" {
-			items = nil
-			sc := bufio.NewScanner(stdin)
-			for sc.Scan() {
-				if line := strings.TrimSpace(sc.Text()); line != "" {
-					items = append(items, line)
-				}
-			}
-			if err := sc.Err(); err != nil {
-				return err
-			}
+		items, err := itemArgs(rest[1:], stdin)
+		if err != nil {
+			return err
 		}
 		return c.call("PUT", "/playlist", map[string]any{"items": items})
+	case cmd == "library":
+		return c.library(rest)
+	case cmd == "playlists":
+		return c.playlists(rest, stdin)
 	case cmd == "credits" && len(rest) == 1 && (rest[0] == "start" || rest[0] == "end"):
 		return c.call("POST", "/credits", map[string]string{"kind": rest[0]})
 	case cmd == "events" && len(rest) == 0:
@@ -238,4 +243,134 @@ func (c *client) events() error {
 		}
 	}
 	return sc.Err()
+}
+
+// itemArgs returns the items named on the command line, or one per line from stdin for "-".
+func itemArgs(args []string, stdin io.Reader) ([]string, error) {
+	if len(args) != 1 || args[0] != "-" {
+		return args, nil
+	}
+	var items []string
+	sc := bufio.NewScanner(stdin)
+	for sc.Scan() {
+		if line := strings.TrimSpace(sc.Text()); line != "" {
+			items = append(items, line)
+		}
+	}
+	return items, sc.Err()
+}
+
+func (c *client) library(args []string) error {
+	if len(args) == 2 && args[0] == "show" {
+		return c.call("GET", "/library/item?ref="+neturl.QueryEscape(args[1]), nil)
+	}
+	fs := flag.NewFlagSet("library", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	q := fs.String("q", "", "")
+	fl := fs.String("flag", "", "")
+	limit := fs.Int("limit", 0, "")
+	offset := fs.Int("offset", 0, "")
+	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
+		return fmt.Errorf("usage: ctl library [-q TEXT] [-flag NAME] [-limit N] [-offset N] | ctl library show <item>")
+	}
+	v := neturl.Values{}
+	v.Set("q", *q)
+	v.Set("flag", *fl)
+	if *limit > 0 {
+		v.Set("limit", fmt.Sprint(*limit))
+	}
+	if *offset > 0 {
+		v.Set("offset", fmt.Sprint(*offset))
+	}
+	raw, err := c.fetch("GET", "/library?"+v.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	var out struct {
+		Items []struct {
+			Path        string   `json:"path"`
+			DurationSec float64  `json:"duration_sec"`
+			Flags       []string `json:"flags"`
+		}
+		Total int
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return err
+	}
+	for _, it := range out.Items {
+		line := fmt.Sprintf("%8s  %s", clock(it.DurationSec), it.Path)
+		if len(it.Flags) > 0 {
+			line += "  [" + strings.Join(it.Flags, ",") + "]"
+		}
+		fmt.Fprintln(c.out, line)
+	}
+	fmt.Fprintf(c.out, "%d of %d\n", len(out.Items), out.Total)
+	return nil
+}
+
+func (c *client) playlists(args []string, stdin io.Reader) error {
+	path := func(name string, tail ...string) string {
+		return "/playlists/" + neturl.PathEscape(name) + strings.Join(tail, "")
+	}
+	switch {
+	case len(args) == 0:
+		raw, err := c.fetch("GET", "/playlists", nil)
+		if err != nil {
+			return err
+		}
+		var out struct {
+			Playlists []struct {
+				Name   string
+				Items  int
+				Active bool
+			}
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return err
+		}
+		for _, p := range out.Playlists {
+			mark := " "
+			if p.Active {
+				mark = "*"
+			}
+			fmt.Fprintf(c.out, "%s %s (%d items)\n", mark, p.Name, p.Items)
+		}
+		return nil
+	case len(args) == 2 && args[0] == "show":
+		raw, err := c.fetch("GET", path(args[1]), nil)
+		if err != nil {
+			return err
+		}
+		var out struct {
+			Name   string
+			Active bool
+			Items  []item
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return err
+		}
+		fmt.Fprintf(c.out, "%s%s\n", out.Name, map[bool]string{true: " (active)", false: ""}[out.Active])
+		for i, it := range out.Items {
+			fmt.Fprintf(c.out, "%4d  %8s  %s\n", i+1, clock(it.DurationSec), it.Title)
+		}
+		return nil
+	case len(args) >= 3 && (args[0] == "set" || args[0] == "add" || args[0] == "remove"):
+		items, err := itemArgs(args[2:], stdin)
+		if err != nil {
+			return err
+		}
+		body := map[string]any{"items": items}
+		switch args[0] {
+		case "set":
+			return c.call("PUT", path(args[1]), body)
+		case "add":
+			return c.call("POST", path(args[1], "/items"), body)
+		}
+		return c.call("POST", path(args[1], "/remove"), body)
+	case len(args) == 2 && args[0] == "delete":
+		return c.call("DELETE", path(args[1]), nil)
+	case len(args) == 2 && args[0] == "activate":
+		return c.call("POST", path(args[1], "/activate"), nil)
+	}
+	return fmt.Errorf("unknown playlists command (run ctl without arguments for help)")
 }

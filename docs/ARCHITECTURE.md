@@ -26,7 +26,7 @@ Overlay modules output data (text/state/image), rendering is hidden behind an in
 - Item defaults (audio track chosen by rule/language, embedded forced subtitles burned in) live in the Library; a Channel can override. Audio track is fixed per Item before start (no live switching, no viewer choice). No external audio/subtitle files.
 - Credits: optional Library field per Item, `credits: [{start, end?}]` (empty `end` = to the end of the Item, allows post-credits scenes). Filled by `ctl`, by `mark-credits start|end` during live playback (records the current offset), and by container chapters at ingest; auto-detection is later. No segments, no Credits Skip for that Item.
 - Credits Skip: separate Command (not a Skip), available only inside a credits segment, role-gated (admin/moderator by default). Jumps to the segment's `end` (decoder restarts with `-ss`) or, with empty `end`, to the next Item. Does not touch Skip Chance. The cut is hard, followed by a 1–2 s black/silence (or Slate) grace, no fade; length is Channel config.
-- Playlist: restarts from the beginning when exhausted. Playlist of Playlists, max 2 levels. Optional Slate when there is nothing to play.
+- Playlist: restarts from the beginning when exhausted. Named playlists live in the Channel state (the Library stays shared); one is active, and editing the active one keeps the place. Playlist of Playlists, max 2 levels. Optional Slate when there is nothing to play.
 
 ## Control API
 HTTP/JSON for Commands, SSE for events (itemStarted, vote opened/closed/results, errors). Auth: per-client token carrying a role. Stage one: binds only to unix socket / 127.0.0.1; the only clients are local `ctl` and local bots (bots connect outward to chat platforms, no inbound ports). No remote access.

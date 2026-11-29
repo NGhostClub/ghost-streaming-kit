@@ -19,5 +19,5 @@ api:
   listen: 127.0.0.1:8080          # optional, loopback only; clients use tokens (ctl token create <name> <role>)
   permissions:                    # optional: roles allowed per command (status, events, skip, enqueue, playlist, credits, tokens)
     skip: [admin, moderator]
-playlist:                        # Library paths; run cmd/ingest first
+playlist:                        # seeds the playlist `main` of a NEW Channel; afterwards ctl owns playlists
   - films/example.mkv

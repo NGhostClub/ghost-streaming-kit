@@ -31,7 +31,11 @@ type Config struct {
 	// Checkpoint, when set, lets the Channel resume where it stopped.
 	Checkpoint      Checkpointer
 	CheckpointEvery time.Duration // default 5 s
-	Logger          *slog.Logger
+	// Overlay, when set, renders the text drawn over the stream from the current Status; the
+	// engine is told whenever it changes and at least every OverlayEvery (default 1 s).
+	Overlay      func(Status) string
+	OverlayEvery time.Duration
+	Logger       *slog.Logger
 }
 
 // Checkpoint is what a Channel needs to pick up where it left off.
@@ -40,8 +44,6 @@ type Checkpoint struct {
 	Offset      time.Duration
 	PlaylistPos int           // index of the Playlist Item that comes next
 	Queue       []engine.Item // queued Items, the one handed to the engine included
-	// Playlist, when not nil, replaces the configured Playlist (it was changed at runtime).
-	Playlist []engine.Item
 }
 
 type Checkpointer interface {
@@ -100,11 +102,15 @@ type Channel struct {
 	next     *pending
 	resuming *engine.Item // Item resumed at an offset; played from its start if that fails
 	subs     map[chan Event]struct{}
+	overlay  string // text last sent to the engine
 }
 
 func New(cfg Config, eng engine.Engine, clk clock.Clock) *Channel {
 	if cfg.CheckpointEvery == 0 {
 		cfg.CheckpointEvery = 5 * time.Second
+	}
+	if cfg.OverlayEvery == 0 {
+		cfg.OverlayEvery = time.Second
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
@@ -132,11 +138,17 @@ func (c *Channel) Run(ctx context.Context) error {
 	if err := c.begin(ctx); err != nil {
 		return err
 	}
-	var tick <-chan time.Time
+	var tick, overlayTick <-chan time.Time
 	if c.cfg.Checkpoint != nil {
 		t := c.clk.NewTicker(c.cfg.CheckpointEvery)
 		defer t.Stop()
 		tick = t.C()
+	}
+	if c.cfg.Overlay != nil {
+		t := c.clk.NewTicker(c.cfg.OverlayEvery)
+		defer t.Stop()
+		overlayTick = t.C()
+		c.updateOverlay(ctx)
 	}
 	for {
 		select {
@@ -148,11 +160,14 @@ func (c *Channel) Run(ctx context.Context) error {
 			fn(ctx)
 		case <-tick:
 			c.save(ctx)
+		case <-overlayTick:
+			c.updateOverlay(ctx)
 		case ev, ok := <-c.eng.Events():
 			if !ok {
 				return errors.New("engine events closed")
 			}
 			c.onEvent(ctx, ev)
+			c.updateOverlay(ctx)
 		}
 	}
 }
@@ -166,9 +181,6 @@ func (c *Channel) begin(ctx context.Context) error {
 			c.cfg.Logger.Error("loading checkpoint", "err", err)
 		} else if ok {
 			c.queue = cp.Queue
-			if cp.Playlist != nil {
-				c.cfg.Playlist = cp.Playlist
-			}
 			if n := len(c.cfg.Playlist); n > 0 {
 				c.pos = cp.PlaylistPos % n
 			}
@@ -190,8 +202,7 @@ func (c *Channel) begin(ctx context.Context) error {
 
 // snapshot is the state to resume from: the Item the engine holds as next is handed back.
 func (c *Channel) snapshot() Checkpoint {
-	cp := Checkpoint{PlaylistPos: c.pos, Queue: append([]engine.Item(nil), c.queue...),
-		Playlist: append([]engine.Item{}, c.cfg.Playlist...)}
+	cp := Checkpoint{PlaylistPos: c.pos, Queue: append([]engine.Item(nil), c.queue...)}
 	if c.next != nil {
 		if c.next.fromPlaylist {
 			cp.PlaylistPos = c.unpickedPos()
@@ -371,6 +382,52 @@ func (c *Channel) SetPlaylist(ctx context.Context, items []engine.Item) error {
 	})
 }
 
+// ReplacePlaylist swaps in an edited Playlist and keeps the place: the Playlist Item that was
+// due next stays next when it is still there.
+func (c *Channel) ReplacePlaylist(ctx context.Context, items []engine.Item) error {
+	return c.do(ctx, func(runCtx context.Context) error {
+		old := c.cfg.Playlist
+		held := c.next != nil && c.next.fromPlaylist // the engine already holds the next Item
+		cand := ""
+		switch {
+		case held:
+			cand = c.next.item.ID
+		case len(old) > 0:
+			cand = old[c.pos%len(old)].ID
+		}
+		items = append([]engine.Item{}, items...)
+		c.cfg.Playlist = items
+
+		idx := -1
+		for i, it := range items {
+			if cand != "" && it.ID == cand {
+				idx = i
+				break
+			}
+		}
+		switch {
+		case len(items) == 0:
+			c.pos = 0
+			if held {
+				c.next = nil
+			}
+		case idx >= 0 && held:
+			c.pos = (idx + 1) % len(items) // the held Item stays, the Playlist continues after it
+		case idx >= 0:
+			c.pos = idx
+		default:
+			c.pos = min(c.pos, len(items)-1)
+			if held {
+				c.next = nil // the Item it held is gone; a replacement is handed over below
+			}
+		}
+		c.refill(runCtx)
+		c.publish(Event{Type: EvPlaylist})
+		c.save(runCtx)
+		return nil
+	})
+}
+
 func (c *Channel) Playlist(ctx context.Context) ([]engine.Item, error) {
 	var out []engine.Item
 	err := c.do(ctx, func(context.Context) error {
@@ -392,18 +449,39 @@ func (c *Channel) Skip(ctx context.Context) error {
 func (c *Channel) Status(ctx context.Context) (Status, error) {
 	var s Status
 	err := c.do(ctx, func(context.Context) error {
-		s = c.st
-		s.Queue = append([]engine.Item(nil), c.queue...)
-		if c.next != nil {
-			n := c.next.item
-			s.Next = &n
-		}
-		if c.st.Current != nil {
-			s.Position = c.eng.Status().Position
-		}
+		s = c.view()
 		return nil
 	})
 	return s, err
+}
+
+// view is the Status as callers see it; owner goroutine only.
+func (c *Channel) view() Status {
+	s := c.st
+	s.Queue = append([]engine.Item(nil), c.queue...)
+	if c.next != nil {
+		n := c.next.item
+		s.Next = &n
+	}
+	if c.st.Current != nil {
+		s.Position = c.eng.Status().Position
+	}
+	return s
+}
+
+func (c *Channel) updateOverlay(ctx context.Context) {
+	if c.cfg.Overlay == nil {
+		return
+	}
+	text := c.cfg.Overlay(c.view())
+	if text == c.overlay {
+		return
+	}
+	if err := c.eng.SetOverlay(ctx, engine.Overlay{Text: text}); err != nil {
+		c.st.LastError = err
+		return
+	}
+	c.overlay = text
 }
 
 // Subscribe returns a channel of Events until cancel is called or the Channel stops (then the
