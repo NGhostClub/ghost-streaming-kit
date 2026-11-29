@@ -9,8 +9,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/NGhostClub/ghost-streaming-kit/internal/api"
@@ -37,7 +40,7 @@ func ItemFromLibrary(archive string, it library.Item) engine.Item {
 	out := engine.Item{
 		ID:       it.ID,
 		Path:     filepath.Join(archive, filepath.FromSlash(it.Path)),
-		Title:    it.Title,
+		Title:    displayTitle(it.Path, it.Title),
 		Duration: seconds(it.Duration),
 	}
 	if it.GainDB != nil {
@@ -59,6 +62,20 @@ func ItemFromLibrary(archive string, it library.Item) engine.Item {
 		}
 	}
 	return out
+}
+
+var episodeCode = regexp.MustCompile(`(?i)\bS(\d{1,2})E(\d{1,3})\b`)
+
+// displayTitle puts the season and episode from the file name (S01E05) in front of a title that
+// came from the file's own tag, which usually names the episode only.
+func displayTitle(relPath, title string) string {
+	m := episodeCode.FindStringSubmatch(path.Base(relPath))
+	if m == nil || episodeCode.MatchString(title) {
+		return title
+	}
+	season, _ := strconv.Atoi(m[1])
+	episode, _ := strconv.Atoi(m[2])
+	return fmt.Sprintf("S%02dE%02d - %s", season, episode, title)
 }
 
 // merge returns base with every non-zero field of over applied.

@@ -135,3 +135,18 @@ func TestSingleOutputShorthandBecomesMain(t *testing.T) {
 		t.Fatalf("extra=%v specs=%+v", extra, specs)
 	}
 }
+
+func TestItemTitleGetsTheEpisodeCodeFromTheFileName(t *testing.T) {
+	for _, c := range []struct{ path, title, want string }{
+		{"Shows/TBBT/Season 01/TBBT S01E05.m4v", "The Hamburger Postulate", "S01E05 - The Hamburger Postulate"},
+		{"Shows/TBBT/TBBT s2e10.mkv", "Title", "S02E10 - Title"},
+		{"Shows/TBBT/TBBT S01E02.m4v", "TBBT S01E02", "TBBT S01E02"},
+		{"Movies/Clue (1985)/Clue (1985).avi", "Clue", "Clue"},
+		{"Shows/Dir S01E01/movie.mkv", "Name", "Name"},
+	} {
+		got := ItemFromLibrary("/arc", library.Item{Path: c.path, Title: c.title}).Title
+		if got != c.want {
+			t.Errorf("%s: title %q, want %q", c.path, got, c.want)
+		}
+	}
+}
