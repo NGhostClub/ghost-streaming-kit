@@ -83,7 +83,9 @@ var aliases = map[string]string{
 	"help": "help", "помощь": "help", "команды": "help",
 }
 
-const helpText = "!skip — за пропуск, !stay — против, !next N — за следующий фильм, !pl N — за плейлист, !votes — голосования, !now — что идет"
+// helpText must not start with the prefix: the bot may speak from an account whose own lines it
+// hears, and a line that looks like a command would be run as one.
+const helpText = "Команды: !skip — за пропуск, !stay — против, !next N — за следующий фильм, !pl N — за плейлист, !votes — голосования, !now — что идет"
 
 // Handle runs one chat line and returns what to say back (empty for nothing).
 func (b *Bot) Handle(ctx context.Context, m Message) string {

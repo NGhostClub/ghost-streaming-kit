@@ -113,7 +113,6 @@ func authenticatedScript(f **fake) func(ctx context.Context, c *websocket.Conn, 
 		write(ctx, c, "message", `{"channel_id":"5","user_id":100,"user_name":"Вася","user_rights":0,"text":"!skip","isStatus":false}`)
 		write(ctx, c, "message", `{"channel_id":"5","user_id":"5","user_name":"Miker","user_rights":20,"text":"!forceskip"}`)
 		write(ctx, c, "message", `{"channel_id":"5","user_id":31,"user_name":"Мод","user_rights":30,"text":"!титры"}`)
-		write(ctx, c, "message", `{"channel_id":"5","user_id":777,"user_name":"streambot","user_rights":0,"text":"!skip"}`)
 		write(ctx, c, "message", `{"channel_id":"5","user_id":0,"user_name":"","user_rights":0,"text":"!skip"}`)
 		write(ctx, c, "message", `{"channel_id":"5","user_id":9,"user_name":"x","user_rights":0,"text":"!skip","isStatus":true}`)
 		write(ctx, c, "message", `{"channel_id":"5","user_id":101,"user_name":"A&amp;B","user_rights":0,"text":"&lt;3 !next 2"}`)
@@ -133,7 +132,7 @@ func TestAuthJoinAndTheMessagesTheBotSees(t *testing.T) {
 
 	msgs := col.wait(t, 4)
 	if len(msgs) != 4 {
-		t.Fatalf("messages = %+v, want the bot's own, guests and status lines left out", msgs)
+		t.Fatalf("messages = %+v, want guests and status lines left out", msgs)
 	}
 	want := []struct {
 		id, name, text string
@@ -292,5 +291,38 @@ func TestSplit(t *testing.T) {
 	}
 	if got := split("", 10); len(got) != 0 {
 		t.Fatalf("empty = %q", got)
+	}
+}
+
+func TestTheBotHearsItsOwnAccountButNotItsOwnEcho(t *testing.T) {
+	var f *fake
+	f = newFake(t, func(ctx context.Context, c *websocket.Conn, n int) {
+		write(ctx, c, "welcome", `{}`)
+		f.read(ctx, c)
+		write(ctx, c, "success_auth", `{"user_id":"5","user_name":"Miker"}`) // the bot runs on the streamer's account
+		f.read(ctx, c)
+		write(ctx, c, "success_join", `{"channel_streamer":{"id":5}}`)
+		for {
+			fr := f.read(ctx, c)
+			if fr.Type == "" {
+				return
+			}
+			if fr.Type == "send_message" { // the chat shows the bot's line back, from its account
+				var d struct{ Text string }
+				json.Unmarshal(fr.Data, &d)
+				write(ctx, c, "message", `{"user_id":5,"user_name":"Miker","user_rights":20,"text":"`+d.Text+`"}`)
+				write(ctx, c, "message", `{"user_id":5,"user_name":"Miker","user_rights":20,"text":"!forceskip"}`)
+			}
+		}
+	})
+	ch := New(Config{URL: f.url(), Channel: "5", UserID: 5, Token: "t", SendEvery: time.Millisecond})
+	col, _ := start(t, ch)
+	time.Sleep(200 * time.Millisecond) // joined
+	ch.Say(context.Background(), "Выбираем следующий фильм")
+	msgs := col.wait(t, 1)
+	time.Sleep(200 * time.Millisecond)
+	msgs = col.wait(t, 1)
+	if len(msgs) != 1 || msgs[0].Text != "!forceskip" || !msgs[0].Streamer {
+		t.Fatalf("messages = %+v, want only the streamer's own command: the bot's echo is dropped", msgs)
 	}
 }

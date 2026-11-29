@@ -72,13 +72,16 @@ type Chat struct {
 	ready  bool // joined, so sending can work
 	conn   *websocket.Conn
 	selfID string
+	// echoes are the lines the bot just sent: the chat shows them back as messages of the bot's
+	// own account, which may be the streamer's, whose own commands must still be heard.
+	echoes map[string]time.Time
 }
 
 var _ bot.Chat = (*Chat)(nil)
 
 func New(cfg Config) *Chat {
 	cfg.setDefaults()
-	return &Chat{cfg: cfg, out: make(chan string, 20)}
+	return &Chat{cfg: cfg, out: make(chan string, 20), echoes: map[string]time.Time{}}
 }
 
 type frame struct {
@@ -239,8 +242,11 @@ func (c *Chat) session(ctx context.Context, handle func(bot.Message)) error {
 			self := c.selfID
 			c.mu.Unlock()
 			id := string(m.UserID)
-			if id == "" || id == "0" || id == self {
-				continue // guests cannot be told apart, and the bot does not answer itself
+			if id == "" || id == "0" {
+				continue // guests cannot be told apart
+			}
+			if id == self && c.isEcho(html.UnescapeString(m.Text)) {
+				continue // the bot's own line coming back
 			}
 			handle(bot.Message{
 				Platform:  Platform,
@@ -267,6 +273,7 @@ func (c *Chat) writer(ctx context.Context, conn *websocket.Conn) {
 		case <-ctx.Done():
 			return
 		case text := <-c.out:
+			c.noteSent(text)
 			err := send(ctx, conn, "send_message", map[string]any{
 				"channel_id": c.cfg.Channel, "text": text, "color": "", "icon": "", "role": "", "mobile": 0,
 			})
@@ -280,6 +287,32 @@ func (c *Chat) writer(ctx context.Context, conn *websocket.Conn) {
 			}
 		}
 	}
+}
+
+const echoWindow = time.Minute
+
+func (c *Chat) noteSent(text string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	for t, at := range c.echoes {
+		if now.Sub(at) > echoWindow {
+			delete(c.echoes, t)
+		}
+	}
+	c.echoes[strings.TrimSpace(text)] = now
+}
+
+// isEcho reports, once, that text is a line the bot sent a moment ago.
+func (c *Chat) isEcho(text string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := strings.TrimSpace(text)
+	at, ok := c.echoes[key]
+	if ok {
+		delete(c.echoes, key)
+	}
+	return ok && time.Since(at) <= echoWindow
 }
 
 var ErrReadOnly = errors.New("goodgame: the bot has no account, it can only read the chat")

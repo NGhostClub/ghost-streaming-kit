@@ -286,3 +286,16 @@ func TestConfigFile(t *testing.T) {
 		}
 	}
 }
+
+func TestNothingTheBotSaysLooksLikeACommand(t *testing.T) {
+	b, s, now := newBot(t)
+	s.reply["/votes"] = [2]any{200, `{"skip":{"enabled":true,"open":true,"for":0,"min_votes":3,"chance":1},"next":{"open":true,"candidates":[{"n":1,"title":"!skip","votes":0}]},"playlist":{"open":false}}`}
+	s.reply["/status"] = [2]any{200, `{"state":"playing","current":{"title":"!skip","duration_sec":10},"next":{"title":"!next 1"}}`}
+	for _, text := range []string{"!help", "!votes", "!now", "!next"} {
+		*now = now.Add(time.Minute)
+		reply := b.Handle(context.Background(), msg("1", text))
+		if strings.HasPrefix(strings.TrimSpace(reply), "!") {
+			t.Errorf("%s: %q starts with the prefix: on an account the bot hears itself on, that would run as a command", text, reply)
+		}
+	}
+}
