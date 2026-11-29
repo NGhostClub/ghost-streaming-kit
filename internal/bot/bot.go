@@ -76,18 +76,29 @@ func (b *Bot) Run(ctx context.Context) error {
 	})
 }
 
-// command aliases: English and Russian, as chat users type them.
+// command aliases: every command has English and Russian names, as chat users type them. A new
+// command must get both (TestEveryCommandHasEnglishAndRussianAliases enforces it).
 var aliases = map[string]string{
+	// skip: vote for skipping the current film
 	"skip": "skip", "скип": "skip", "пропуск": "skip",
-	"stay": "stay", "нескип": "stay", "остаться": "stay",
-	"vote": "next", "голос": "next", "next": "next", "дальше": "next", "следующий": "next",
-	"nextpl": "pl", "следплейлист": "pl", "pl": "pl", "плейлист": "pl",
-	"voting": "voting", "голосования": "voting",
-	"votes": "votes", "голоса": "votes",
-	"now": "now", "сейчас": "now",
-	"forceskip": "forceskip", "форскип": "forceskip",
-	"skipcredits": "skipcredits", "титры": "skipcredits",
-	"help": "help", "помощь": "help", "команды": "help",
+	// stay: vote against skipping
+	"stay": "stay", "keep": "stay", "noskip": "stay", "нескип": "stay", "остаться": "stay", "оставить": "stay",
+	// next: vote for the next film
+	"vote": "next", "next": "next", "голос": "next", "дальше": "next", "следующий": "next",
+	// pl: vote for the next playlist
+	"nextpl": "pl", "nextplaylist": "pl", "playlist": "pl", "pl": "pl", "следплейлист": "pl", "плейлист": "pl",
+	// voting: the streamer's switch for the skip and next votes
+	"voting": "voting", "votemode": "voting", "голосования": "voting",
+	// votes: what can be voted on now
+	"votes": "votes", "polls": "votes", "голоса": "votes",
+	// now: what is playing
+	"now": "now", "current": "now", "playing": "now", "сейчас": "now", "играет": "now",
+	// forceskip: the streamer's and moderators' skip
+	"forceskip": "forceskip", "fskip": "forceskip", "форскип": "forceskip",
+	// skipcredits: jump past the credits
+	"skipcredits": "skipcredits", "credits": "skipcredits", "титры": "skipcredits", "скиптитры": "skipcredits",
+	// help
+	"help": "help", "commands": "help", "помощь": "help", "команды": "help",
 }
 
 // helpText must not start with the prefix: the bot may speak from an account whose own lines it
