@@ -144,8 +144,8 @@ func renditionFD(i int) int {
 // each rendition to its own pipe.
 func encoderArgs(c *Config, videoFIFO, audioFIFO, overlay string) []string {
 	e := c.Encode
-	draw := fmt.Sprintf("drawtext=fontfile=%s:textfile=%s:reload=1:expansion=none:x=40:y=40:fontsize=34:"+
-		"fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=12", quoteFilterValue(c.Font), quoteFilterValue(overlay))
+	draw := fmt.Sprintf("drawtext=fontfile=%s:textfile=%s:reload=1:expansion=none:x=40:y=40:fontsize=%d:"+
+		"fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=12", quoteFilterValue(c.Font), quoteFilterValue(overlay), max(16, e.Width/50))
 	args := []string{
 		"-hide_banner", "-loglevel", "warning", "-nostats", "-y",
 		// -probesize/-analyzeduration: the encoder must not wait for data to probe raw inputs

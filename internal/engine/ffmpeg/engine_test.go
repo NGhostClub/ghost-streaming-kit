@@ -198,7 +198,7 @@ func TestEncoderArgs(t *testing.T) {
 	got := strings.Join(encoderArgs(&c, "/w/v.fifo", "/w/a.fifo", "/w/overlay.txt"), " ")
 	for _, want := range []string{
 		"-probesize 32 -analyzeduration 0 -i /w/v.fifo", "-probesize 32 -analyzeduration 0 -i /w/a.fifo",
-		"-vf drawtext=", "textfile='/w/overlay.txt':reload=1:expansion=none", "h264_nvenc", "-rc cbr -b:v 6000k",
+		"-vf drawtext=", "textfile='/w/overlay.txt':reload=1:expansion=none", "fontsize=38:", "h264_nvenc", "-rc cbr -b:v 6000k",
 		"-g 60", "-f mpegts pipe:1",
 	} {
 		if !strings.Contains(got, want) {
@@ -225,6 +225,17 @@ func TestEncoderArgsWithExtraRenditions(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("args lack %q:\n%s", want, got)
 		}
+	}
+}
+
+func TestOverlayFontScalesWithTheFrameWidth(t *testing.T) {
+	c := Config{Encode: Encode{Width: 1280, Height: 720, FPS: 30, VideoKbps: 3500, Preset: "p4", AudioKbps: 128, SampleRate: 48000}, Font: "/f.ttf"}
+	if got := strings.Join(encoderArgs(&c, "/v", "/a", "/o"), " "); !strings.Contains(got, "fontsize=25:") {
+		t.Errorf("720p: want fontsize=25 (width/50):\n%s", got)
+	}
+	c.Encode.Width = 320
+	if got := strings.Join(encoderArgs(&c, "/v", "/a", "/o"), " "); !strings.Contains(got, "fontsize=16:") {
+		t.Errorf("tiny frame: want the minimum fontsize 16:\n%s", got)
 	}
 }
 
