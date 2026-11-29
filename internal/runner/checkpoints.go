@@ -18,6 +18,8 @@ type saved struct {
 	OffsetMS    int64    `json:"offset_ms"`
 	PlaylistPos int      `json:"playlist_pos"`
 	Queue       []string `json:"queue"`
+	// Playlist is set once the Playlist was changed at runtime; nil keeps the configured one.
+	Playlist *[]string `json:"playlist,omitempty"`
 }
 
 type checkpoints struct {
@@ -35,6 +37,13 @@ func (c *checkpoints) Save(ctx context.Context, cp core.Checkpoint) error {
 	}
 	for _, it := range cp.Queue {
 		s.Queue = append(s.Queue, it.ID)
+	}
+	if cp.Playlist != nil {
+		ids := make([]string, 0, len(cp.Playlist))
+		for _, it := range cp.Playlist {
+			ids = append(ids, it.ID)
+		}
+		s.Playlist = &ids
 	}
 	return c.store.Put(ctx, checkpointKey, s)
 }
@@ -59,6 +68,16 @@ func (c *checkpoints) Load(ctx context.Context) (core.Checkpoint, bool, error) {
 			c.log.Warn("queued item is gone from the Library", "item", id, "err", err)
 		} else {
 			cp.Queue = append(cp.Queue, it)
+		}
+	}
+	if s.Playlist != nil {
+		cp.Playlist = []engine.Item{}
+		for _, id := range *s.Playlist {
+			if it, err := c.resolve(ctx, id); err != nil {
+				c.log.Warn("playlist item is gone from the Library", "item", id, "err", err)
+			} else {
+				cp.Playlist = append(cp.Playlist, it)
+			}
 		}
 	}
 	return cp, true, nil

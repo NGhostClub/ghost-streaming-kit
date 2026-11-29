@@ -40,6 +40,8 @@ type Checkpoint struct {
 	Offset      time.Duration
 	PlaylistPos int           // index of the Playlist Item that comes next
 	Queue       []engine.Item // queued Items, the one handed to the engine included
+	// Playlist, when not nil, replaces the configured Playlist (it was changed at runtime).
+	Playlist []engine.Item
 }
 
 type Checkpointer interface {
@@ -52,8 +54,30 @@ type Status struct {
 	State     State
 	Since     time.Time
 	Current   *engine.Item
+	Position  time.Duration // where the current Item is, counted in the file
 	Next      *engine.Item
+	Queue     []engine.Item
 	LastError error
+}
+
+type EventType string
+
+const (
+	EvState    EventType = "state"
+	EvStarted  EventType = "started"
+	EvEnded    EventType = "ended"
+	EvFailed   EventType = "failed"
+	EvQueue    EventType = "queue"
+	EvPlaylist EventType = "playlist"
+)
+
+// Event is what subscribers (the Control API, bots) are told about.
+type Event struct {
+	Type  EventType
+	Time  time.Time
+	State State
+	Item  *engine.Item
+	Error string
 }
 
 // pending is the Item handed to the engine to play after the current one.
@@ -75,6 +99,7 @@ type Channel struct {
 	pos      int // next Playlist index
 	next     *pending
 	resuming *engine.Item // Item resumed at an offset; played from its start if that fails
+	subs     map[chan Event]struct{}
 }
 
 func New(cfg Config, eng engine.Engine, clk clock.Clock) *Channel {
@@ -90,12 +115,19 @@ func New(cfg Config, eng engine.Engine, clk clock.Clock) *Channel {
 		clk:  clk,
 		cmds: make(chan func(context.Context)),
 		done: make(chan struct{}),
+		subs: map[chan Event]struct{}{},
 	}
 }
 
 // Run owns the Channel until ctx is cancelled.
 func (c *Channel) Run(ctx context.Context) error {
 	defer close(c.done)
+	defer func() {
+		for ch := range c.subs {
+			close(ch)
+		}
+		c.subs = nil
+	}()
 	c.setState(Starting)
 	if err := c.begin(ctx); err != nil {
 		return err
@@ -134,6 +166,9 @@ func (c *Channel) begin(ctx context.Context) error {
 			c.cfg.Logger.Error("loading checkpoint", "err", err)
 		} else if ok {
 			c.queue = cp.Queue
+			if cp.Playlist != nil {
+				c.cfg.Playlist = cp.Playlist
+			}
 			if n := len(c.cfg.Playlist); n > 0 {
 				c.pos = cp.PlaylistPos % n
 			}
@@ -155,11 +190,11 @@ func (c *Channel) begin(ctx context.Context) error {
 
 // snapshot is the state to resume from: the Item the engine holds as next is handed back.
 func (c *Channel) snapshot() Checkpoint {
-	cp := Checkpoint{PlaylistPos: c.pos, Queue: append([]engine.Item(nil), c.queue...)}
+	cp := Checkpoint{PlaylistPos: c.pos, Queue: append([]engine.Item(nil), c.queue...),
+		Playlist: append([]engine.Item{}, c.cfg.Playlist...)}
 	if c.next != nil {
 		if c.next.fromPlaylist {
-			n := len(c.cfg.Playlist)
-			cp.PlaylistPos = (c.pos + n - 1) % n
+			cp.PlaylistPos = c.unpickedPos()
 		} else {
 			cp.Queue = append([]engine.Item{c.next.item}, cp.Queue...)
 		}
@@ -192,10 +227,13 @@ func (c *Channel) onEvent(ctx context.Context, ev engine.Event) {
 		c.resuming = nil
 		c.setState(Playing)
 		c.handNext(ctx)
+		c.publish(Event{Type: EvStarted, Item: &it})
 		c.save(ctx)
 	case engine.ItemFailed:
 		c.st.LastError = ev.Err
 		c.cfg.Logger.Warn("item failed", "item", ev.Item.ID, "err", ev.Err)
+		failed := ev.Item
+		c.publish(Event{Type: EvFailed, Item: &failed, Error: ev.Err.Error()})
 		if c.resuming != nil && c.resuming.ID == ev.Item.ID && ev.Item.Offset > 0 {
 			// the resume position could not be used: play the Item from its start instead
 			it := ev.Item
@@ -208,6 +246,10 @@ func (c *Channel) onEvent(ctx context.Context, ev engine.Event) {
 		}
 		fallthrough
 	case engine.ItemEnded:
+		if ev.Kind == engine.ItemEnded {
+			ended := ev.Item
+			c.publish(Event{Type: EvEnded, Item: &ended})
+		}
 		if c.next == nil {
 			c.st.Current = nil
 			c.setState(Slate)
@@ -246,6 +288,23 @@ func (c *Channel) setState(s State) {
 	c.st.State = s
 	c.st.Since = c.clk.Now()
 	c.cfg.Logger.Info("state", "state", s)
+	c.publish(Event{Type: EvState, State: s})
+}
+
+// publish tells every subscriber; one that is not keeping up misses the event.
+func (c *Channel) publish(ev Event) {
+	ev.Time = c.clk.Now()
+	for ch := range c.subs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func (c *Channel) unpickedPos() int {
+	n := len(c.cfg.Playlist)
+	return (c.pos + n - 1) % n
 }
 
 // do runs fn in the owner goroutine and waits for it.
@@ -266,26 +325,59 @@ func (c *Channel) do(ctx context.Context, fn func(context.Context) error) error 
 	}
 }
 
+// refill makes the engine play something when it has nothing, or hold something next.
+func (c *Channel) refill(ctx context.Context) {
+	switch {
+	case c.st.State == Slate:
+		if it, _, ok := c.pickNext(); ok {
+			c.setState(Starting)
+			if err := c.eng.Load(ctx, it); err != nil {
+				c.st.LastError = err
+			}
+		}
+	case c.next == nil:
+		c.handNext(ctx)
+	}
+}
+
 // Enqueue puts an Item in the queue; queued Items play before the Playlist continues.
 func (c *Channel) Enqueue(ctx context.Context, it engine.Item) error {
 	return c.do(ctx, func(runCtx context.Context) error {
 		c.queue = append(c.queue, it)
-		switch {
-		case c.st.State == Slate:
-			next, _, _ := c.pickNext()
-			c.setState(Starting)
-			return c.eng.Load(runCtx, next)
-		case c.next == nil:
-			c.handNext(runCtx)
-		case c.next.fromPlaylist:
+		if c.next != nil && c.next.fromPlaylist {
 			// a queued Item takes the place of the Playlist Item the engine was holding
-			c.pos = (c.pos + len(c.cfg.Playlist) - 1) % len(c.cfg.Playlist)
+			c.pos = c.unpickedPos()
 			c.next = nil
-			c.handNext(runCtx)
 		}
+		c.refill(runCtx)
+		c.publish(Event{Type: EvQueue})
 		c.save(runCtx)
 		return nil
 	})
+}
+
+// SetPlaylist replaces the Playlist; it plays from its start once the current Item ends.
+func (c *Channel) SetPlaylist(ctx context.Context, items []engine.Item) error {
+	return c.do(ctx, func(runCtx context.Context) error {
+		c.cfg.Playlist = append([]engine.Item{}, items...)
+		c.pos = 0
+		if c.next != nil && c.next.fromPlaylist {
+			c.next = nil
+		}
+		c.refill(runCtx)
+		c.publish(Event{Type: EvPlaylist})
+		c.save(runCtx)
+		return nil
+	})
+}
+
+func (c *Channel) Playlist(ctx context.Context) ([]engine.Item, error) {
+	var out []engine.Item
+	err := c.do(ctx, func(context.Context) error {
+		out = append(out, c.cfg.Playlist...)
+		return nil
+	})
+	return out, err
 }
 
 func (c *Channel) Skip(ctx context.Context) error {
@@ -301,11 +393,38 @@ func (c *Channel) Status(ctx context.Context) (Status, error) {
 	var s Status
 	err := c.do(ctx, func(context.Context) error {
 		s = c.st
+		s.Queue = append([]engine.Item(nil), c.queue...)
 		if c.next != nil {
 			n := c.next.item
 			s.Next = &n
 		}
+		if c.st.Current != nil {
+			s.Position = c.eng.Status().Position
+		}
 		return nil
 	})
 	return s, err
+}
+
+// Subscribe returns a channel of Events until cancel is called or the Channel stops (then the
+// channel is closed).
+func (c *Channel) Subscribe(ctx context.Context) (events <-chan Event, cancel func(), err error) {
+	ch := make(chan Event, 64)
+	err = c.do(ctx, func(context.Context) error {
+		c.subs[ch] = struct{}{}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return ch, func() {
+		// the owner closes ch when it stops; otherwise remove it here
+		c.do(context.Background(), func(context.Context) error {
+			if _, ok := c.subs[ch]; ok {
+				delete(c.subs, ch)
+				close(ch)
+			}
+			return nil
+		})
+	}, nil
 }

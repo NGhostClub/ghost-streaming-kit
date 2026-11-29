@@ -79,3 +79,25 @@ func TestLoadRejectsUnsetVariables(t *testing.T) {
 		t.Fatalf("err = %v, want it to name the variable", err)
 	}
 }
+
+func TestAPIListenMustBeLoopback(t *testing.T) {
+	for addr, ok := range map[string]bool{
+		"127.0.0.1:8080": true, "localhost:8080": true, "[::1]:8080": true,
+		"0.0.0.0:8080": false, "192.168.1.5:8080": false, ":8080": false, "nonsense": false,
+	} {
+		_, err := config.Load(write(t, strings.Replace(minimal, "%s", "/o.ts", 1)+"api:\n  listen: \""+addr+"\"\n"))
+		if (err == nil) != ok {
+			t.Errorf("listen %q: err = %v, want ok=%v", addr, err, ok)
+		}
+	}
+}
+
+func TestSocketPathDefaultsToTheWorkDir(t *testing.T) {
+	c, err := config.Load(write(t, strings.Replace(minimal, "%s", "/o.ts", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.SocketPath(); got != "/var/lib/main/work/control.sock" {
+		t.Fatalf("socket = %q", got)
+	}
+}

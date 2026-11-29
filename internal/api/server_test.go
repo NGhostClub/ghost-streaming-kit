@@ -1,0 +1,315 @@
+package api_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/NGhostClub/ghost-streaming-kit/internal/api"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/clock"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/core"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/engine"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/engine/fake"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/library"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/store"
+)
+
+type rig struct {
+	t      *testing.T
+	eng    *fake.Engine
+	lib    *library.Library
+	st     *store.Store
+	local  *httptest.Server // the unix-socket side: trusted, local
+	remote *httptest.Server // the 127.0.0.1 side: bearer tokens
+}
+
+func item(id string) engine.Item { return engine.Item{ID: id, Title: id, Duration: time.Minute} }
+
+func newRig(t *testing.T, matrix api.Matrix, playlist ...string) *rig {
+	t.Helper()
+	dir := t.TempDir()
+	lib, err := library.Open(filepath.Join(dir, "lib.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lib.Close(); st.Close() })
+
+	ctx := context.Background()
+	for _, p := range []string{"a.mkv", "b.mkv", "c.mkv"} {
+		if err := lib.Upsert(ctx, library.Item{Path: p, Title: p, Duration: 60}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolve := func(ctx context.Context, ref string) (engine.Item, error) {
+		it, err := lib.ByPath(ctx, ref)
+		if err != nil {
+			it, err = lib.Get(ctx, ref)
+		}
+		return engine.Item{ID: it.ID, Title: it.Title, Duration: time.Duration(it.Duration * float64(time.Second))}, err
+	}
+	var pl []engine.Item
+	for _, p := range playlist {
+		it, err := resolve(ctx, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pl = append(pl, it)
+	}
+
+	eng := fake.New()
+	ch := core.New(core.Config{Playlist: pl}, eng, clock.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)))
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- ch.Run(runCtx) }()
+	t.Cleanup(func() { cancel(); <-done })
+
+	srv := api.New(api.Options{Channel: ch, Library: lib, Tokens: st, Resolve: resolve, Matrix: matrix})
+	r := &rig{t: t, eng: eng, lib: lib, st: st}
+	r.local = httptest.NewServer(srv.Handler(api.LocalSocket()))
+	r.remote = httptest.NewServer(srv.Handler(api.BearerToken(api.TokensFromStore(st))))
+	t.Cleanup(func() { r.local.Close(); r.remote.Close() })
+	return r
+}
+
+func (r *rig) token(role string) string {
+	r.t.Helper()
+	secret, err := r.st.CreateToken(context.Background(), "t-"+role, role)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return secret
+}
+
+func call(t *testing.T, srv *httptest.Server, method, path, token string, body any) (int, map[string]any) {
+	t.Helper()
+	var rd *bytes.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	} else {
+		rd = bytes.NewReader(nil)
+	}
+	req, _ := http.NewRequest(method, srv.URL+path, rd)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func (r *rig) playing(id string) {
+	r.t.Helper()
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: item(id)})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, st := call(r.t, r.local, "GET", "/status", "", nil); st["state"] == "playing" {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	r.t.Fatal("never playing")
+}
+
+func TestRolesDecideWhatIsAllowed(t *testing.T) {
+	r := newRig(t, nil, "a.mkv")
+	r.playing("x")
+	viewer, mod := r.token("viewer"), r.token("moderator")
+
+	for _, tc := range []struct {
+		name, method, path, token string
+		want                      int
+	}{
+		{"no token", "GET", "/status", "", http.StatusUnauthorized},
+		{"bad token", "GET", "/status", "cs_nope", http.StatusUnauthorized},
+		{"viewer reads", "GET", "/status", viewer, http.StatusOK},
+		{"viewer cannot skip", "POST", "/skip", viewer, http.StatusForbidden},
+		{"moderator skips", "POST", "/skip", mod, http.StatusOK},
+		{"moderator cannot touch tokens", "GET", "/tokens", mod, http.StatusForbidden},
+	} {
+		if code, _ := call(t, r.remote, tc.method, tc.path, tc.token, nil); code != tc.want {
+			t.Errorf("%s: %s %s = %d, want %d", tc.name, tc.method, tc.path, code, tc.want)
+		}
+	}
+	if r.eng.Skips() != 1 {
+		t.Fatalf("engine skips = %d, want only the moderator's", r.eng.Skips())
+	}
+}
+
+func TestTokensAreLocalOnlyEvenForAdmins(t *testing.T) {
+	r := newRig(t, nil)
+	admin := r.token("admin")
+	if code, _ := call(t, r.remote, "GET", "/tokens", admin, nil); code != http.StatusForbidden {
+		t.Fatalf("admin token over the network = %d, want 403", code)
+	}
+	code, out := call(t, r.local, "POST", "/tokens", "", map[string]string{"name": "bot", "role": "moderator"})
+	if code != http.StatusOK || !strings.HasPrefix(out["token"].(string), "cs_") {
+		t.Fatalf("create = %d %v", code, out)
+	}
+	secret := out["token"].(string)
+	if code, _ := call(t, r.remote, "POST", "/skip", secret, nil); code == http.StatusUnauthorized || code == http.StatusForbidden {
+		t.Fatalf("the new token was refused: %d", code)
+	}
+	if code, _ := call(t, r.local, "POST", "/tokens", "", map[string]string{"name": "bot", "role": "viewer"}); code != http.StatusConflict {
+		t.Fatalf("duplicate name = %d, want 409", code)
+	}
+	if code, _ := call(t, r.local, "POST", "/tokens", "", map[string]string{"name": "x", "role": "root"}); code != http.StatusBadRequest {
+		t.Fatalf("bad role = %d, want 400", code)
+	}
+	if code, _ := call(t, r.local, "DELETE", "/tokens/bot", "", nil); code != http.StatusOK {
+		t.Fatalf("revoke = %d", code)
+	}
+	if code, _ := call(t, r.remote, "GET", "/status", secret, nil); code != http.StatusUnauthorized {
+		t.Fatalf("revoked token = %d, want 401", code)
+	}
+}
+
+func TestPermissionOverridesFromConfig(t *testing.T) {
+	m, err := api.DefaultMatrix().WithOverrides(map[string][]string{"skip": {"viewer", "moderator", "admin"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newRig(t, m)
+	r.playing("x")
+	if code, _ := call(t, r.remote, "POST", "/skip", r.token("viewer"), nil); code != http.StatusOK {
+		t.Fatalf("viewer skip with the override = %d, want 200", code)
+	}
+	if _, err := api.DefaultMatrix().WithOverrides(map[string][]string{"nope": {"admin"}}); err == nil {
+		t.Fatal("want an error for an unknown command")
+	}
+	if _, err := api.DefaultMatrix().WithOverrides(map[string][]string{"skip": {"root"}}); err == nil {
+		t.Fatal("want an error for an unknown role")
+	}
+}
+
+func TestSkipWhileNothingPlaysIsAConflict(t *testing.T) {
+	r := newRig(t, nil)
+	if code, _ := call(t, r.local, "POST", "/skip", "", nil); code != http.StatusConflict {
+		t.Fatalf("skip with nothing playing = %d, want 409", code)
+	}
+}
+
+func TestEnqueueByPathAndById(t *testing.T) {
+	r := newRig(t, nil)
+	if code, out := call(t, r.local, "POST", "/queue", "", map[string]string{"item": "b.mkv"}); code != http.StatusOK || out["id"] != library.ItemID("b.mkv") {
+		t.Fatalf("by path = %d %v", code, out)
+	}
+	if code, _ := call(t, r.local, "POST", "/queue", "", map[string]string{"item": library.ItemID("c.mkv")}); code != http.StatusOK {
+		t.Fatalf("by id = %d", code)
+	}
+	if code, _ := call(t, r.local, "POST", "/queue", "", map[string]string{"item": "nope.mkv"}); code != http.StatusNotFound {
+		t.Fatalf("unknown = %d, want 404", code)
+	}
+	if code, _ := call(t, r.local, "POST", "/queue", "", map[string]any{"item": 5}); code != http.StatusBadRequest {
+		t.Fatalf("bad body = %d, want 400", code)
+	}
+}
+
+func TestPlaylistReadAndReplace(t *testing.T) {
+	r := newRig(t, nil, "a.mkv")
+	_, out := call(t, r.local, "GET", "/playlist", "", nil)
+	if items := out["items"].([]any); len(items) != 1 {
+		t.Fatalf("playlist = %v", out)
+	}
+	code, out := call(t, r.local, "PUT", "/playlist", "", map[string]any{"items": []string{"b.mkv", "c.mkv"}})
+	if code != http.StatusOK || len(out["items"].([]any)) != 2 {
+		t.Fatalf("put = %d %v", code, out)
+	}
+	_, out = call(t, r.local, "GET", "/playlist", "", nil)
+	first := out["items"].([]any)[0].(map[string]any)
+	if first["id"] != library.ItemID("b.mkv") {
+		t.Fatalf("playlist after put = %v", out)
+	}
+	if code, _ := call(t, r.local, "PUT", "/playlist", "", map[string]any{"items": []string{"nope.mkv"}}); code != http.StatusNotFound {
+		t.Fatalf("unknown item = %d, want 404", code)
+	}
+}
+
+func TestMarkCreditsStartAndEnd(t *testing.T) {
+	r := newRig(t, nil)
+	id := library.ItemID("a.mkv")
+	if code, _ := call(t, r.local, "POST", "/credits", "", map[string]string{"kind": "start"}); code != http.StatusConflict {
+		t.Fatalf("nothing playing = %d, want 409", code)
+	}
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: engine.Item{ID: id, Title: "a"}})
+	r.playing(id)
+
+	r.eng.SetStatus(engine.Status{Position: 100 * time.Second})
+	if code, out := call(t, r.local, "POST", "/credits", "", map[string]string{"kind": "start"}); code != http.StatusOK {
+		t.Fatalf("start = %d %v", code, out)
+	}
+	r.eng.SetStatus(engine.Status{Position: 130 * time.Second})
+	if code, _ := call(t, r.local, "POST", "/credits", "", map[string]string{"kind": "end"}); code != http.StatusOK {
+		t.Fatalf("end = %d", code)
+	}
+	if code, _ := call(t, r.local, "POST", "/credits", "", map[string]string{"kind": "end"}); code != http.StatusConflict {
+		t.Fatalf("second end = %d, want 409 (no open segment)", code)
+	}
+	if code, _ := call(t, r.local, "POST", "/credits", "", map[string]string{"kind": "middle"}); code != http.StatusBadRequest {
+		t.Fatalf("bad kind = %d, want 400", code)
+	}
+
+	it, err := r.lib.Get(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(it.Credits) != 1 || it.Credits[0].Start != 100 || it.Credits[0].End == nil || *it.Credits[0].End != 130 {
+		t.Fatalf("credits = %+v, want one segment 100..130", it.Credits)
+	}
+}
+
+func TestEventsStreamSnapshotThenChanges(t *testing.T) {
+	r := newRig(t, nil)
+	req, _ := http.NewRequest("GET", r.remote.URL+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+r.token("viewer"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("status %d type %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+
+	events := make(chan string, 16)
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			if name, ok := strings.CutPrefix(sc.Text(), "event: "); ok {
+				events <- name
+			}
+		}
+		close(events)
+	}()
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case got := <-events:
+			if got != want {
+				t.Fatalf("event %q, want %q", got, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no %q event", want)
+		}
+	}
+	expect("snapshot")
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: item("x")})
+	expect("state")
+	expect("started")
+}

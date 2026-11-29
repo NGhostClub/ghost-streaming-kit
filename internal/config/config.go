@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 	"time"
 
@@ -22,6 +24,15 @@ type Encode struct {
 	SampleRate int    `yaml:"sample_rate"`
 }
 
+type API struct {
+	// Socket is the unix socket of the local admin API; default: control.sock in WorkDir.
+	Socket string `yaml:"socket"`
+	// Listen is an optional 127.0.0.1 address for clients that use bearer tokens (bots).
+	Listen string `yaml:"listen"`
+	// Permissions replaces the Roles allowed for a Command, e.g. skip: [admin, moderator].
+	Permissions map[string][]string `yaml:"permissions"`
+}
+
 type Config struct {
 	Channel string `yaml:"channel"`
 	// Archive is the root the Library paths are relative to.
@@ -34,6 +45,7 @@ type Config struct {
 	Encode          Encode        `yaml:"encode"`
 	Playlist        []string      `yaml:"playlist"` // Library paths, relative to Archive
 	CheckpointEvery time.Duration `yaml:"checkpoint_every"`
+	API             API           `yaml:"api"`
 }
 
 var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -80,5 +92,19 @@ func (c Config) validate() error {
 			errs = append(errs, fmt.Errorf("%s is required", name))
 		}
 	}
+	if c.API.Listen != "" {
+		host, _, err := net.SplitHostPort(c.API.Listen)
+		if ip := net.ParseIP(host); err != nil || (host != "localhost" && (ip == nil || !ip.IsLoopback())) {
+			errs = append(errs, fmt.Errorf("api.listen %q must be a loopback address such as 127.0.0.1:8080", c.API.Listen))
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// SocketPath is where the local admin API listens.
+func (c Config) SocketPath() string {
+	if c.API.Socket != "" {
+		return c.API.Socket
+	}
+	return filepath.Join(c.WorkDir, "control.sock")
 }

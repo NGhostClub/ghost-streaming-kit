@@ -14,5 +14,10 @@ encode:                          # all optional, these are the defaults
   audio_kbps: 160
   sample_rate: 48000
 checkpoint_every: 5s
+api:
+  # socket: /var/lib/cinema/main/work/control.sock   # default: control.sock in workdir (admin, mode 0600)
+  listen: 127.0.0.1:8080          # optional, loopback only; clients use tokens (ctl token create <name> <role>)
+  permissions:                    # optional: roles allowed per command (status, events, skip, enqueue, playlist, credits, tokens)
+    skip: [admin, moderator]
 playlist:                        # Library paths; run cmd/ingest first
   - films/example.mkv

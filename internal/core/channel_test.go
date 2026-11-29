@@ -342,3 +342,127 @@ func TestStopSavesAFinalCheckpoint(t *testing.T) {
 		t.Fatalf("saves %d -> %d, want a final save on stop", before, after)
 	}
 }
+
+func nextEvent(t *testing.T, ch <-chan core.Event) core.Event {
+	t.Helper()
+	select {
+	case ev, ok := <-ch:
+		if !ok {
+			t.Fatal("event channel closed")
+		}
+		return ev
+	case <-time.After(2 * time.Second):
+		t.Fatal("no event")
+	}
+	return core.Event{}
+}
+
+func TestSubscribersAreToldWhatHappens(t *testing.T) {
+	h := start(t, item("a"))
+	events, cancel, err := h.ch.Subscribe(h.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+
+	h.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: item("a")})
+	var got []string
+	for len(got) < 2 {
+		ev := nextEvent(t, events)
+		switch ev.Type {
+		case core.EvState:
+			got = append(got, "state:"+string(ev.State))
+		case core.EvStarted:
+			got = append(got, "started:"+ev.Item.ID)
+		}
+	}
+	if got[0] != "state:playing" || got[1] != "started:a" {
+		t.Fatalf("events = %v", got)
+	}
+
+	h.eng.Emit(engine.Event{Kind: engine.ItemFailed, Item: item("a"), Err: errors.New("boom")})
+	for {
+		if ev := nextEvent(t, events); ev.Type == core.EvFailed {
+			if ev.Error != "boom" || ev.Item.ID != "a" {
+				t.Fatalf("failed event = %+v", ev)
+			}
+			break
+		}
+	}
+}
+
+func TestSubscribeChannelClosesWhenTheChannelStops(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := core.New(core.Config{}, fake.New(), clock.NewFake(time.Time{}))
+	done := make(chan error, 1)
+	go func() { done <- ch.Run(ctx) }()
+	events, stop, err := ch.Subscribe(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	<-done
+	for range events { // drains and ends because the Channel closed it
+	}
+	stop() // safe after the Channel stopped
+}
+
+func TestSetPlaylistReplacesWhatTheEngineHolds(t *testing.T) {
+	h := start(t, item("a"), item("b"))
+	h.started("a")
+	h.eventually("next b", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "b" })
+
+	if err := h.ch.SetPlaylist(h.ctx, []engine.Item{item("x"), item("y")}); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("next x", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "x" })
+	pl, err := h.ch.Playlist(h.ctx)
+	if err != nil || len(pl) != 2 || pl[0].ID != "x" {
+		t.Fatalf("playlist = %v err %v", ids(pl), err)
+	}
+	h.eng.Emit(engine.Event{Kind: engine.ItemEnded, Item: item("a")})
+	h.started("x")
+	h.eventually("next y", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "y" })
+}
+
+func TestSetPlaylistStartsPlayingFromSlate(t *testing.T) {
+	h := start(t)
+	h.eventually("slate", func(s core.Status) bool { return s.State == core.Slate })
+	if err := h.ch.SetPlaylist(h.ctx, []engine.Item{item("x")}); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("starting", func(s core.Status) bool { return s.State == core.Starting })
+	if got := ids(h.eng.Loaded()); len(got) != 1 || got[0] != "x" {
+		t.Fatalf("loaded = %v", got)
+	}
+}
+
+func TestStatusShowsQueueAndPosition(t *testing.T) {
+	h := start(t, item("a"))
+	h.started("a")
+	h.eng.SetStatus(engine.Status{Position: 42 * time.Second})
+	if err := h.ch.Enqueue(h.ctx, item("x")); err != nil {
+		t.Fatal(err)
+	}
+	// the Playlist Item the engine held is replaced by x, so x is next and nothing waits behind it
+	s := h.eventually("x next", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "x" })
+	if s.Position != 42*time.Second || len(s.Queue) != 0 {
+		t.Fatalf("position = %v queue = %v, want 42s and an empty queue", s.Position, ids(s.Queue))
+	}
+	if err := h.ch.Enqueue(h.ctx, item("y")); err != nil {
+		t.Fatal(err)
+	}
+	s = h.eventually("y queued", func(s core.Status) bool { return len(s.Queue) == 1 })
+	if s.Queue[0].ID != "y" {
+		t.Fatalf("queue = %v, want [y]", ids(s.Queue))
+	}
+}
+
+func TestResumeRestoresARuntimePlaylist(t *testing.T) {
+	mem := &memCheckpoint{cp: &core.Checkpoint{Playlist: []engine.Item{item("x"), item("y")}, PlaylistPos: 1}}
+	h := startWith(t, mem, item("a"))
+	h.eventually("starting", func(s core.Status) bool { return s.State == core.Starting })
+	if got := ids(h.eng.Loaded()); len(got) != 1 || got[0] != "y" {
+		t.Fatalf("loaded = %v, want y (position 1 of the saved playlist)", got)
+	}
+}

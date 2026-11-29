@@ -107,4 +107,22 @@ func TestCheckpointsRoundTripAndDropItemsGoneFromTheLibrary(t *testing.T) {
 	if len(cp.Queue) != 1 || cp.Queue[0].Path != "/arc/b.mkv" {
 		t.Fatalf("queue = %+v, want only b (the other id is gone)", cp.Queue)
 	}
+	if cp.Playlist != nil {
+		t.Fatalf("playlist = %+v, want nil (never changed at runtime)", cp.Playlist)
+	}
+
+	// a Playlist changed at runtime is saved whole, ids that vanished are dropped
+	if err := cps.Save(ctx, core.Checkpoint{Playlist: []engine.Item{{ID: b}, {ID: "gone"}, {ID: a}}}); err != nil {
+		t.Fatal(err)
+	}
+	cp, _, _ = cps.Load(ctx)
+	if len(cp.Playlist) != 2 || cp.Playlist[0].Path != "/arc/b.mkv" || cp.Playlist[1].Path != "/arc/a.mkv" {
+		t.Fatalf("playlist = %+v, want b then a", cp.Playlist)
+	}
+	if err := cps.Save(ctx, core.Checkpoint{Playlist: []engine.Item{}}); err != nil {
+		t.Fatal(err)
+	}
+	if cp, _, _ = cps.Load(ctx); cp.Playlist == nil || len(cp.Playlist) != 0 {
+		t.Fatalf("an emptied playlist must stay empty (not fall back to the config): %+v", cp.Playlist)
+	}
 }

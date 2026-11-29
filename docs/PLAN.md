@@ -20,8 +20,10 @@ Order follows risk and dependency. Each milestone ends with tests and one commit
 - Fixed on the way: `Engine.Close` hung when a writer was stuck on a FIFO the encoder no longer read (FIFOs are now non-blocking so Close can interrupt the write).
 
 ## M4 Control API and ctl
-- `internal/api`: HTTP/JSON Commands and SSE events (`/health` included), `Authenticator` with unix socket (Admin) and 127.0.0.1 bearer token; role to Command matrix. `cmd/ctl`: status, skip, enqueue, playlist, flags, `mark-credits`.
-- Done: ctl drives a running runner locally; role checks covered by tests.
+- `internal/api`: HTTP/JSON Commands (`/status`, `/health`, `/skip`, `/queue`, `/playlist`, `/credits`, `/tokens`) and SSE (`/events`: a status snapshot, then every change). `Authenticator` per listener: the unix socket (trusted by file mode 0600, Admin, local) and an optional loopback TCP address (bearer tokens with a role). Role to Command matrix with defaults and `api.permissions` overrides in the config; token management is local-only even for admin tokens. `cmd/ctl`: status, skip, queue, playlist, credits start|end, events, token list|create|revoke.
+- Core grew `SetPlaylist`, `Playlist`, `Subscribe` (events: state, started, ended, failed, queue, playlist) and status with position and queue; a Playlist changed at runtime is part of the checkpoint (a configured Playlist only seeds it). Tokens live in the Channel state database as hashes (secret shown once).
+- Done: on the homelab `ctl` drives a running runner over the socket (queue, skip, playlist set, credits start/end written into the Library, events), a moderator token works over `127.0.0.1` but gets 403 for tokens, and no/bad/revoked tokens get 401; SIGTERM exits 0 and removes the socket.
+- Not here: `flags` (they belong to the voting settings in M5); the role of the Portal and any remote access (see PORTAL.md).
 
 ## M5 Voting and Credits Skip
 - `internal/voting`: Voting Mode interface; Skip Vote with Skip Chance, Next Vote, Playlist Vote; flags hot-pluggable; clock-driven windows; vote results as Overlay text; Credits Skip command.

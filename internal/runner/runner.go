@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/NGhostClub/ghost-streaming-kit/internal/api"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/clock"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/config"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/core"
@@ -106,6 +110,17 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		}
 		return ItemFromLibrary(cfg.Archive, it), nil
 	}
+	// the API accepts a Library path or an id
+	resolveRef := func(ctx context.Context, ref string) (engine.Item, error) {
+		if it, err := lib.ByPath(ctx, ref); err == nil {
+			return ItemFromLibrary(cfg.Archive, it), nil
+		}
+		return resolve(ctx, ref)
+	}
+	matrix, err := api.DefaultMatrix().WithOverrides(cfg.API.Permissions)
+	if err != nil {
+		return err
+	}
 
 	eng, err := ffmpeg.New(ffmpeg.Config{
 		Encode: encodeFrom(cfg.Encode), Output: cfg.Output, WorkDir: cfg.WorkDir, Logger: log,
@@ -130,11 +145,62 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		CheckpointEvery: cfg.CheckpointEvery,
 		Logger:          log,
 	}, eng, clock.Real{})
+	apiSrv := api.New(api.Options{Channel: ch, Library: lib, Tokens: st, Resolve: resolveRef, Matrix: matrix, Logger: log})
+	stopAPI, err := serveAPI(cfg, apiSrv, st, log)
+	if err != nil {
+		cancel(err)
+		eng.Close()
+		return err
+	}
 	runErr := ch.Run(runCtx)
+	stopAPI() // after Run: it closes the event streams, so Shutdown does not wait for them
 	closeErr := eng.Close()
 
 	if cause := context.Cause(runCtx); ctx.Err() == nil && cause != nil {
 		runErr = errors.Join(runErr, cause)
 	}
 	return errors.Join(runErr, closeErr)
+}
+
+// serveAPI listens on the unix socket (admin, trusted by file permissions) and, when configured,
+// on a loopback TCP address (bearer tokens). The returned func stops both.
+func serveAPI(cfg config.Config, srv *api.Server, st *store.Store, log *slog.Logger) (stop func(), err error) {
+	sock := cfg.SocketPath()
+	if err := os.MkdirAll(filepath.Dir(sock), 0o755); err != nil {
+		return nil, err
+	}
+	os.Remove(sock) // a stale socket from a crashed run
+	unixLn, err := net.Listen("unix", sock)
+	if err != nil {
+		return nil, fmt.Errorf("api socket: %w", err)
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		unixLn.Close()
+		return nil, err
+	}
+	servers := []*http.Server{{Handler: srv.Handler(api.LocalSocket())}}
+	listeners := []net.Listener{unixLn}
+	if cfg.API.Listen != "" {
+		tcpLn, err := net.Listen("tcp", cfg.API.Listen)
+		if err != nil {
+			unixLn.Close()
+			return nil, fmt.Errorf("api listen: %w", err)
+		}
+		servers = append(servers, &http.Server{Handler: srv.Handler(api.BearerToken(api.TokensFromStore(st)))})
+		listeners = append(listeners, tcpLn)
+	}
+	for i := range servers {
+		log.Info("api listening", "addr", listeners[i].Addr().String())
+		go servers[i].Serve(listeners[i])
+	}
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, s := range servers {
+			if s.Shutdown(ctx) != nil {
+				s.Close()
+			}
+		}
+		os.Remove(sock)
+	}, nil
 }
