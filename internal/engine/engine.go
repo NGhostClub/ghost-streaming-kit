@@ -10,10 +10,15 @@ import (
 // Item is one playable entry handed to the engine.
 type Item struct {
 	ID         string
-	Path       string
+	Path       string // absolute path of the file
 	Title      string
+	Duration   time.Duration // full length of the file
 	AudioTrack int
-	Offset     time.Duration
+	Offset     time.Duration // start position inside the file
+	GainDB     float64       // fixed loudness gain
+	// BurnSubtitle burns the embedded subtitle stream SubtitleIndex into the picture (forced subs).
+	BurnSubtitle  bool
+	SubtitleIndex int
 }
 
 // Overlay is the data the engine renders over the stream.

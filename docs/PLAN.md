@@ -10,6 +10,8 @@ Order follows risk and dependency. Each milestone ends with tests and one commit
 ## M2 ffmpeg engine
 - `internal/engine/ffmpeg`: Go port of the spike per [RUNNER.md](RUNNER.md): decoder per Item, buffered feeder with two independent writers padding to the target duration, one long-lived NVENC encoder, `drawtext` overlay file, warm-up of the next decoder, skip, Slate/black filler, SRT/file Outputs.
 - Done: integration test on the target host (cross-compiled, run over SSH) plays the spike playlist with zero timestamp gaps and a skip, matching spike numbers.
+- Status: done. Unit tests use a stand-in ffmpeg (the test binary re-executed); `FFMPEG_INTEGRATION=1 MEDIA_DIR=... go test -run Integration` runs the real pipeline: events in order (started a, ended a, started b, ended b after a skip, started c, ended c), 49.6 s of output with no timestamp deviation in video or audio.
+- Notes: `Load` plays at once and is not replaced by a later `Enqueue`; events are serialized (ended before the next started) although the two writers run apart. Not done here: restarting a crashed encoder (M3, with the runner), Slate image instead of black (filler is black and silent), Items without an audio track. The encoder logs "Resumed reading ... lag 0.3s" for the audio input about every 6 s, also in the spike; output timestamps are unaffected, cause not investigated.
 
 ## M3 Channel state, config, runner wiring
 - `internal/store` (per-Channel SQLite: queue, active Playlist, position checkpoint about every 5 s, runtime settings, Viewer identities), `internal/config` (YAML: `encode`, Output Profiles, roles, voting flags, paths), `cmd/runner` wiring Library + core + ffmpeg engine, resume after crash, SIGTERM shutdown.
