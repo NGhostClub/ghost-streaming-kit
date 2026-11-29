@@ -55,7 +55,15 @@ func Run(ctx context.Context, lib *library.Library, opt Options) (Summary, error
 	var sum Summary
 	err := filepath.WalkDir(opt.Root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			if p == opt.Root {
+				return err // nothing to scan at all
+			}
+			// a folder or file that cannot be read (lost+found, a permission) must not stop the scan
+			fmt.Fprintf(opt.Report, "SKIP %s: %v\n", p, err)
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()

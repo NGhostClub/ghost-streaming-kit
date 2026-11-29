@@ -121,3 +121,22 @@ func TestRunMeasuresLoudnessOfItemsIngestedWithoutIt(t *testing.T) {
 		t.Fatalf("summary=%+v meters=%d, want unchanged item measured once", sum, e.meters)
 	}
 }
+
+func TestRunSkipsUnreadableFoldersAndGoesOn(t *testing.T) {
+	e := newEnv(t, map[string]string{"films/a.mp4": "a", "locked/b.avi": "b", "z/c.mkv": "a"})
+	locked := filepath.Join(e.root, "locked")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a folder without permissions")
+	}
+	sum := e.run(false, false)
+	if sum.New != 2 || sum.Failed != 0 {
+		t.Fatalf("summary = %+v, want the two readable files ingested", sum)
+	}
+	if !strings.Contains(e.report.String(), "SKIP "+locked) {
+		t.Fatalf("report = %q, want the folder named", e.report.String())
+	}
+}
