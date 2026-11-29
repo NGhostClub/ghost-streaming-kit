@@ -19,8 +19,10 @@ const noticeFor = 10 * time.Second
 // restart (the Skip Chance, the settings, who voted) reaches the state database; all are optional.
 type VotingConfig struct {
 	Settings voting.Settings
-	Chance   float64 // the Skip Chance to start from; 0 means a fresh 1
-	Rand     func() float64
+	// Restrictions are what the active playlist forbids (a series playlist has no skip votes).
+	Restrictions voting.Restrictions
+	Chance       float64 // the Skip Chance to start from; 0 means a fresh 1
+	Rand         func() float64
 
 	SaveChance   func(float64)
 	SaveSettings func(voting.Settings)
@@ -83,9 +85,40 @@ func (c *Channel) itemStartedVotes(ctx context.Context, it engine.Item) {
 			c.publish(Event{Type: EvVote, Vote: &VoteEvent{Kind: "skip", Action: "opened"}})
 		}
 	}
+	c.armNextVote(it)
+	c.openNextVote(c.clk.Now()) // already due, for a short Item
+}
+
+// armNextVote schedules the Next Vote of the playing Item: it opens OpenBefore ahead of its closing
+// time but not while the Item's Skip Vote window is still running (the two do not overlap), and
+// there is none when less than half a minute would be left.
+func (c *Channel) armNextVote(it engine.Item) {
+	c.nextArmed = false
 	now := c.clk.Now()
 	closeAt := now.Add(closePoint(it, time.Duration(c.settings.Next.CloseBefore)) - it.Offset)
-	if c.nextVote.Open(now, c.nextCandidates(it), closeAt) {
+	openAt := closeAt.Add(-time.Duration(c.settings.Next.OpenBefore))
+	if sk := c.skip.Status(); sk.Open && sk.Deadline.After(openAt) {
+		openAt = sk.Deadline
+	}
+	if openAt.Before(now) {
+		openAt = now
+	}
+	if closeAt.Sub(openAt) < 30*time.Second {
+		return
+	}
+	c.nextArmed, c.nextOpenAt, c.nextCloseAt, c.nextItem = true, openAt, closeAt, it
+}
+
+// openNextVote opens the armed Next Vote when its time has come.
+func (c *Channel) openNextVote(now time.Time) {
+	if !c.nextArmed || now.Before(c.nextOpenAt) {
+		return
+	}
+	c.nextArmed = false
+	if c.st.Current == nil || c.st.Current.ID != c.nextItem.ID {
+		return
+	}
+	if c.nextVote.Open(now, c.nextCandidates(c.nextItem), c.nextCloseAt) {
 		c.publish(Event{Type: EvVote, Vote: &VoteEvent{Kind: "next", Action: "opened"}})
 	}
 }
@@ -130,6 +163,7 @@ func (c *Channel) itemEndedVotes(playedOut bool) {
 	}
 	c.skip.ItemEnded(playedOut && !c.cutShort)
 	c.cutShort = false
+	c.nextArmed = false
 	c.nextVote.Close() // an unfinished vote has no use once the Item is over
 	c.saveChance()
 }
@@ -143,6 +177,7 @@ func (c *Channel) tickVotes(ctx context.Context) {
 		c.notice = ""
 	}
 	c.skip.Tick(now)
+	c.openNextVote(now)
 	if w, closed := c.nextVote.Tick(now); closed {
 		c.applyNextWinner(ctx, w)
 	}
@@ -283,11 +318,54 @@ func (c *Channel) SetVotingSettings(ctx context.Context, s voting.Settings) erro
 	}
 	return c.do(ctx, func(context.Context) error {
 		c.settings = s
-		c.skip.Configure(s.Skip)
-		c.nextVote.Configure(s.Next)
+		c.applySettings()
 		if save := c.cfg.Voting.SaveSettings; save != nil {
 			save(s)
 		}
 		return nil
 	})
+}
+
+// applySettings hands the vote machines the Channel settings with the active playlist's
+// restrictions applied.
+func (c *Channel) applySettings() {
+	eff := c.restrict.Apply(c.settings)
+	c.skip.Configure(eff.Skip)
+	c.nextVote.Configure(eff.Next)
+}
+
+// SetRestrictions says what the active playlist forbids; it takes effect from the next Item.
+func (c *Channel) SetRestrictions(ctx context.Context, r voting.Restrictions) error {
+	if c.skip == nil {
+		return ErrVotingOff
+	}
+	return c.do(ctx, func(context.Context) error {
+		c.restrict = r
+		c.applySettings()
+		return nil
+	})
+}
+
+// SetVotingFlags switches the skip and next votes on or off (nil leaves one alone), keeping every
+// other setting. It takes effect from the next Item.
+func (c *Channel) SetVotingFlags(ctx context.Context, skip, next *bool) (voting.Settings, error) {
+	var out voting.Settings
+	err := c.do(ctx, func(context.Context) error {
+		if c.skip == nil {
+			return ErrVotingOff
+		}
+		if skip != nil {
+			c.settings.Skip.Enabled = *skip
+		}
+		if next != nil {
+			c.settings.Next.Enabled = *next
+		}
+		c.applySettings()
+		if save := c.cfg.Voting.SaveSettings; save != nil {
+			save(c.settings)
+		}
+		out = c.settings
+		return nil
+	})
+	return out, err
 }

@@ -505,6 +505,10 @@ func TestVotingFlagOffIsForbidden(t *testing.T) {
 
 func TestNextVoteOverHTTPByNumberIdOrTitle(t *testing.T) {
 	r := newRig(t, nil, "a.mkv", "b.mkv", "c.mkv", "d.mkv")
+	// a short Item keeps its skip vote and gets no next vote; switch the skip vote off for this one
+	if code, _ := call(t, r.local, "POST", "/votes/flags", "", map[string]any{"skip": false}); code != http.StatusOK {
+		t.Fatalf("flags = %d", code)
+	}
 	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: engine.Item{ID: library.ItemID("a.mkv"), Title: "a.mkv", Duration: 100 * time.Second}})
 	r.waitPlaying()
 
@@ -603,5 +607,65 @@ func TestSkipCreditsOverHTTP(t *testing.T) {
 	}
 	if loaded := r.eng.Loaded(); loaded[len(loaded)-1].Offset != 50*time.Second {
 		t.Fatalf("loaded %+v, want the Item again at 50 s", loaded[len(loaded)-1])
+	}
+}
+
+func TestVoteFlagsAreForAdminsAndModeratorsAndKeepTheOtherSettings(t *testing.T) {
+	r := newRig(t, nil)
+	if code, _ := call(t, r.remote, "POST", "/votes/flags", r.token("viewer"), map[string]any{"skip": false}); code != http.StatusForbidden {
+		t.Fatalf("viewer = %d, want 403", code)
+	}
+	code, out := call(t, r.remote, "POST", "/votes/flags", r.token("moderator"), map[string]any{"skip": false})
+	if code != http.StatusOK || out["skip"] != false || out["next"] != true {
+		t.Fatalf("moderator = %d %v, want skip off and next left on", code, out)
+	}
+	_, set := call(t, r.local, "GET", "/settings", "", nil)
+	if set["skip"].(map[string]any)["min_votes"].(float64) != 3 {
+		t.Fatalf("other settings changed: %v", set)
+	}
+	code, out = call(t, r.local, "POST", "/votes/flags", "", map[string]any{"skip": true, "next": false})
+	if code != http.StatusOK || out["skip"] != true || out["next"] != false {
+		t.Fatalf("both = %d %v", code, out)
+	}
+}
+
+func TestPlaylistOptionsSwitchVotesOffForTheActivePlaylist(t *testing.T) {
+	r := newRig(t, nil, "a.mkv", "b.mkv")
+	for _, p := range []string{"anime", "films"} {
+		call(t, r.local, "PUT", "/playlists/"+p, "", map[string]any{"items": []string{"c.mkv", "d.mkv"}})
+	}
+	code, out := call(t, r.local, "PUT", "/playlists/anime/options", "", map[string]any{"no_skip_vote": true})
+	if code != http.StatusOK || out["no_skip_vote"] != true || out["no_next_vote"] != false {
+		t.Fatalf("options = %d %v", code, out)
+	}
+	// a partial update keeps the other option
+	call(t, r.local, "PUT", "/playlists/anime/options", "", map[string]any{"no_next_vote": true})
+	_, list := call(t, r.local, "GET", "/playlists", "", nil)
+	for _, p := range list["playlists"].([]any) {
+		pl := p.(map[string]any)
+		switch pl["name"] {
+		case "anime":
+			if pl["no_skip_vote"] != true || pl["no_next_vote"] != true {
+				t.Fatalf("anime = %v", pl)
+			}
+		case "films":
+			if pl["no_skip_vote"] != false {
+				t.Fatalf("films must be unrestricted: %v", pl)
+			}
+		}
+	}
+
+	// activating the restricted playlist closes the votes from the next Item
+	if code, _ := call(t, r.local, "POST", "/playlists/anime/activate", "", nil); code != http.StatusOK {
+		t.Fatalf("activate = %d", code)
+	}
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: item("x")})
+	r.waitPlaying()
+	_, votes := call(t, r.local, "GET", "/votes", "", nil)
+	if votes["skip"].(map[string]any)["enabled"] != false || votes["next"].(map[string]any)["enabled"] != false {
+		t.Fatalf("votes = %v, want both off on a restricted playlist", votes)
+	}
+	if code, _ := call(t, r.local, "PUT", "/playlists/nope/options", "", map[string]any{"no_skip_vote": true}); code != http.StatusNotFound {
+		t.Fatalf("unknown playlist = %d, want 404", code)
 	}
 }

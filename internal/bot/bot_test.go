@@ -3,6 +3,7 @@ package bot_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -133,9 +134,17 @@ func TestChoiceVotesNeedANumberAndGoToTheRightEndpoint(t *testing.T) {
 		t.Fatalf("no argument: %q", reply)
 	}
 	*now = now.Add(time.Minute)
-	b.Handle(ctx, msg("1", "!next 2"))
-	if c := s.last(); c.Path != "/votes/next" || !strings.Contains(c.Body, `"candidate":"2"`) {
-		t.Fatalf("next: %+v", c)
+	for _, text := range []string{"!vote 2", "!next 2", "!голос 2"} { // !next is the old name
+		*now = now.Add(time.Minute)
+		b.Handle(ctx, msg("1", text))
+		if c := s.last(); c.Path != "/votes/next" || !strings.Contains(c.Body, `"candidate":"2"`) {
+			t.Fatalf("%s: %+v", text, c)
+		}
+	}
+	*now = now.Add(time.Minute)
+	b.Handle(ctx, msg("1", "!nextpl anime"))
+	if c := s.last(); c.Path != "/votes/playlist" || !strings.Contains(c.Body, `"candidate":"anime"`) {
+		t.Fatalf("nextpl: %+v", c)
 	}
 	*now = now.Add(time.Minute)
 	b.Handle(ctx, msg("1", "!плейлист horror"))
@@ -201,13 +210,61 @@ func TestOnlyTheStreamerAndModeratorsMaySkip(t *testing.T) {
 	}
 }
 
+func TestOnlyTheStreamerSwitchesVotingAndKeepsTheRestOfTheSettings(t *testing.T) {
+	b, s, now := newBot(t)
+	ctx := context.Background()
+	s.reply["/votes/flags"] = [2]any{200, `{"skip":false,"next":true}`}
+	s.reply["/votes"] = [2]any{200, `{"skip":{"enabled":true},"next":{"enabled":false},"playlist":{}}`}
+
+	// moderators of the chat are not enough: it is the streamer's switch
+	m := msg("1", "!голосования выкл")
+	m.Moderator = true
+	if reply := b.Handle(ctx, m); !strings.Contains(reply, "только стример") || s.count() != 0 {
+		t.Fatalf("moderator: %q, calls %d", reply, s.count())
+	}
+
+	for _, tc := range []struct{ text, body string }{
+		{"!голосования выкл пропуск", `{"skip":false}`},
+		{"!voting on next", `{"next":true}`},
+		{"!голосования вкл", `{"next":true,"skip":true}`},
+		{"!voting off", `{"next":false,"skip":false}`},
+	} {
+		*now = now.Add(time.Minute)
+		m := msg("9", tc.text)
+		m.Streamer = true
+		reply := b.Handle(ctx, m)
+		c := s.last()
+		if c.Path != "/votes/flags" || !jsonEqual(c.Body, tc.body) || !strings.Contains(reply, "голосования: пропуск выкл, следующий фильм вкл") {
+			t.Errorf("%q: %+v reply %q, want %s", tc.text, c, reply, tc.body)
+		}
+	}
+
+	*now = now.Add(time.Minute)
+	m = msg("9", "!голосования")
+	m.Streamer = true
+	if reply := b.Handle(ctx, m); reply != "голосования: пропуск вкл, следующий фильм выкл" {
+		t.Errorf("status: %q", reply)
+	}
+	*now = now.Add(time.Minute)
+	m = msg("9", "!голосования может")
+	m.Streamer = true
+	if reply := b.Handle(ctx, m); !strings.Contains(reply, "вкл|выкл") {
+		t.Errorf("bad argument: %q", reply)
+	}
+}
+
+func jsonEqual(a, b string) bool {
+	var x, y any
+	return json.Unmarshal([]byte(a), &x) == nil && json.Unmarshal([]byte(b), &y) == nil && fmt.Sprint(x) == fmt.Sprint(y)
+}
+
 func TestVotesAndNowLines(t *testing.T) {
 	b, s, now := newBot(t)
 	ctx := context.Background()
 	s.reply["/votes"] = [2]any{200, `{"skip":{"enabled":true,"open":true,"for":1,"against":0,"min_votes":3,"chance":0.8},
 		"next":{"open":true,"candidates":[{"n":1,"title":"Alien","votes":2},{"n":2,"title":"Heat","votes":0}]},"playlist":{"open":false,"candidates":[]}}`}
 	reply := b.Handle(ctx, msg("1", "!votes"))
-	for _, want := range []string{"пропуск: 1/3 за, 0 против, шанс 80%", "следующий (!next N): 1) Alien (2)  2) Heat (0)"} {
+	for _, want := range []string{"пропуск: 1/3 за, 0 против, шанс 80%", "следующий (!vote N): 1) Alien (2)  2) Heat (0)"} {
 		if !strings.Contains(reply, want) {
 			t.Errorf("votes line %q lacks %q", reply, want)
 		}

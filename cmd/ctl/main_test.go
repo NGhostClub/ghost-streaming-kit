@@ -69,6 +69,9 @@ func TestCommandsMapToRequests(t *testing.T) {
 		{[]string{"playlists", "remove", "night", "c.mkv"}, "", "POST", "/playlists/night/remove", `{"items":["c.mkv"]}`},
 		{[]string{"playlists", "delete", "night"}, "", "DELETE", "/playlists/night", ""},
 		{[]string{"playlists", "activate", "night"}, "", "POST", "/playlists/night/activate", ""},
+		{[]string{"playlists", "options", "anime", "skip=off", "next=off"}, "", "PUT", "/playlists/anime/options", `{"no_skip_vote":true,"no_next_vote":true}`},
+		{[]string{"playlists", "options", "films", "skip=on"}, "", "PUT", "/playlists/films/options", `{"no_skip_vote":false}`},
+		{[]string{"vote", "flags", "skip=off", "next=on"}, "", "POST", "/votes/flags", `{"skip":false,"next":true}`},
 		{[]string{"token", "list"}, "", "GET", "/tokens", ""},
 		{[]string{"token", "create", "bot", "moderator"}, "", "POST", "/tokens", `{"name":"bot","role":"moderator"}`},
 		{[]string{"token", "revoke", "bot"}, "", "DELETE", "/tokens/bot", ""},
@@ -162,8 +165,8 @@ func TestLibraryListingSendsTheFiltersAndPrintsATable(t *testing.T) {
 }
 
 func TestPlaylistsListAndShow(t *testing.T) {
-	_, out, _, _ := ctlRun(t, 200, `{"playlists":[{"name":"main","items":3,"active":true},{"name":"night","items":0,"active":false}]}`, "", "playlists")
-	if out != "* main (3 items)\n  night (0 items)\n" {
+	_, out, _, _ := ctlRun(t, 200, `{"playlists":[{"name":"main","items":3,"active":true},{"name":"anime","items":9,"active":false,"no_skip_vote":true,"no_next_vote":true},{"name":"night","items":0,"active":false,"no_skip_vote":true}]}`, "", "playlists")
+	if out != "* main (3 items)\n  anime (9 items)  [no skip/next vote]\n  night (0 items)  [no skip vote]\n" {
 		t.Fatalf("list = %q", out)
 	}
 	_, out, _, _ = ctlRun(t, 200, `{"name":"main","active":true,"items":[{"title":"A","duration_sec":65},{"title":"B","duration_sec":3600}]}`, "", "playlists", "show", "main")

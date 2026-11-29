@@ -41,3 +41,4 @@ voting:                          # starting values; ctl settings changes them at
     enabled: false
     candidates: 5
     close_before: 30s            # before the end of the item (or where the closing credits start)
+    open_before: 10m             # the vote opens this long before it closes, after the skip window is over

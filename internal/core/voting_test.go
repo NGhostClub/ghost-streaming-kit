@@ -334,3 +334,106 @@ func TestVotingOffWithoutAConfig(t *testing.T) {
 		t.Fatalf("VotingSettings: %v", err)
 	}
 }
+
+func bothOn() voting.Settings {
+	s := voting.DefaultSettings()
+	s.Skip.Enabled, s.Next.Enabled = true, true
+	return s
+}
+
+func itemOfLength(id string, d time.Duration) engine.Item {
+	it := item(id)
+	it.Duration = d
+	return it
+}
+
+func TestNextVoteOpensShortlyBeforeItClosesNotAtTheStart(t *testing.T) {
+	long := itemOfLength("a", time.Hour)
+	r := startVoting(t, nextOn(), 1, 0, long, longItem("b"), longItem("c"))
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: long})
+	r.eventually("playing", func(s core.Status) bool { return s.State == core.Playing })
+	r.clk.Advance(49*time.Minute + 29*time.Second) // closes at 59:30, opens 10 minutes before: 49:30
+	if s, _ := r.ch.Status(r.ctx); s.Votes.Next.Open {
+		t.Fatal("the vote must not be open before its time")
+	}
+	r.clk.Advance(2 * time.Second)
+	st := r.eventually("open", func(s core.Status) bool { return s.Votes.Next.Open })
+	if got := st.Votes.Next.CloseAt.Sub(r.clk.Now()); got < 9*time.Minute || got > 10*time.Minute {
+		t.Fatalf("closes in %v, want about 10 minutes after opening", got)
+	}
+}
+
+func TestTheNextVoteWaitsForTheEndOfTheSkipWindow(t *testing.T) {
+	ep := itemOfLength("a", 20*time.Minute) // closes at 19:30, would open at 9:30, the skip window runs to 10:00
+	r := startVoting(t, bothOn(), 1, 0, ep, longItem("b"), longItem("c"))
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: ep})
+	st := r.eventually("skip open", func(s core.Status) bool { return s.Votes.Skip.Open })
+	if st.Votes.Next.Open {
+		t.Fatal("the two votes must not be open together")
+	}
+	r.clk.Advance(9*time.Minute + 59*time.Second)
+	if s, _ := r.ch.Status(r.ctx); s.Votes.Next.Open || !s.Votes.Skip.Open {
+		t.Fatalf("at 9:59 the skip window still runs: %+v", s.Votes)
+	}
+	r.clk.Advance(2 * time.Second)
+	st = r.eventually("next opens", func(s core.Status) bool { return s.Votes.Next.Open })
+	if st.Votes.Skip.Open {
+		t.Fatal("the skip window is over when the next vote opens")
+	}
+}
+
+func TestNoNextVoteWhenTheSkipWindowLeavesNoRoom(t *testing.T) {
+	r := startVoting(t, bothOn(), 1, 0, longItem("a"), longItem("b"), longItem("c")) // 100 s items, a 10-minute skip window
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: longItem("a")})
+	r.eventually("skip open", func(s core.Status) bool { return s.Votes.Skip.Open })
+	r.clk.Advance(time.Minute)
+	if s, _ := r.ch.Status(r.ctx); s.Votes.Next.Open {
+		t.Fatal("a short Item keeps its skip vote and gets no next vote")
+	}
+}
+
+func TestPlaylistRestrictionsSwitchVotesOffForItsItems(t *testing.T) {
+	r := startVoting(t, bothOn(), 1, 0, longItem("a"), longItem("b"), longItem("c"))
+	if err := r.ch.SetRestrictions(r.ctx, voting.Restrictions{NoSkipVote: true, NoNextVote: true}); err != nil {
+		t.Fatal(err)
+	}
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: longItem("a")})
+	st := r.eventually("playing", func(s core.Status) bool { return s.State == core.Playing })
+	if st.Votes.Skip.Enabled || st.Votes.Skip.Open || st.Votes.Next.Open {
+		t.Fatalf("votes = %+v, want both off for a restricted playlist", st.Votes)
+	}
+	if _, err := r.ch.CastSkip(r.ctx, voter("x"), true); !errors.Is(err, voting.ErrDisabled) {
+		t.Fatalf("a skip ballot: %v, want it refused", err)
+	}
+	if set, _ := r.ch.VotingSettings(r.ctx); !set.Skip.Enabled || !set.Next.Enabled {
+		t.Fatal("the Channel settings must stay as they are; the restriction belongs to the playlist")
+	}
+	// lifting the restriction brings the votes back from the next Item
+	r.ch.SetRestrictions(r.ctx, voting.Restrictions{})
+	r.eng.Emit(engine.Event{Kind: engine.ItemEnded, Item: longItem("a")})
+	r.eng.Emit(engine.Event{Kind: engine.ItemStarted, Item: longItem("b")})
+	r.eventually("skip open again", func(s core.Status) bool { return s.Votes.Skip.Open })
+}
+
+func TestVotingFlagsSwitchOnAndOffKeepingTheRest(t *testing.T) {
+	r := startVoting(t, voting.DefaultSettings(), 1, 0, longItem("a"))
+	yes, no := true, false
+	set, err := r.ch.SetVotingFlags(r.ctx, &yes, nil)
+	if err != nil || !set.Skip.Enabled || set.Next.Enabled {
+		t.Fatalf("skip on: %+v err %v", set, err)
+	}
+	set, _ = r.ch.SetVotingFlags(r.ctx, &no, &yes)
+	if set.Skip.Enabled || !set.Next.Enabled || set.Skip.MinVotes != 3 {
+		t.Fatalf("skip off, next on: %+v, want the other settings kept", set)
+	}
+	r.saved.mu.Lock()
+	persisted := r.saved.settings
+	r.saved.mu.Unlock()
+	if persisted == nil || !persisted.Next.Enabled {
+		t.Fatal("the flags were not handed to the state database")
+	}
+	h := start(t, item("a"))
+	if _, err := h.ch.SetVotingFlags(h.ctx, &yes, nil); !errors.Is(err, core.ErrVotingOff) {
+		t.Fatalf("without voting configured: %v", err)
+	}
+}

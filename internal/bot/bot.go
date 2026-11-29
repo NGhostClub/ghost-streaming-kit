@@ -80,8 +80,9 @@ func (b *Bot) Run(ctx context.Context) error {
 var aliases = map[string]string{
 	"skip": "skip", "скип": "skip", "пропуск": "skip",
 	"stay": "stay", "нескип": "stay", "остаться": "stay",
-	"next": "next", "дальше": "next", "следующий": "next",
-	"pl": "pl", "плейлист": "pl",
+	"vote": "next", "голос": "next", "next": "next", "дальше": "next", "следующий": "next",
+	"nextpl": "pl", "следплейлист": "pl", "pl": "pl", "плейлист": "pl",
+	"voting": "voting", "голосования": "voting",
 	"votes": "votes", "голоса": "votes",
 	"now": "now", "сейчас": "now",
 	"forceskip": "forceskip", "форскип": "forceskip",
@@ -91,7 +92,7 @@ var aliases = map[string]string{
 
 // helpText must not start with the prefix: the bot may speak from an account whose own lines it
 // hears, and a line that looks like a command would be run as one.
-const helpText = "Команды: !skip — за пропуск, !stay — против, !next N — за следующий фильм, !pl N — за плейлист, !votes — голосования, !now — что идет"
+const helpText = "Команды: !skip — за пропуск, !stay — против, !vote N — за следующий фильм, !nextpl N — за плейлист, !votes — голосования, !now — что идет"
 
 // Handle runs one chat line and returns what to say back (empty for nothing).
 func (b *Bot) Handle(ctx context.Context, m Message) string {
@@ -133,6 +134,11 @@ func (b *Bot) Handle(ctx context.Context, m Message) string {
 		err = b.api.VoteChoice(ctx, cmd, who, args[0])
 	case "votes":
 		reply, err = b.api.VotesLine(ctx)
+	case "voting":
+		if !m.Streamer {
+			return mention(m, "включать и выключать голосования может только стример")
+		}
+		reply, err = b.setVoting(ctx, args)
 	case "now":
 		reply, err = b.api.NowLine(ctx)
 	case "help":
@@ -152,6 +158,36 @@ func (b *Bot) Handle(ctx context.Context, m Message) string {
 		return mention(m, explain(err))
 	}
 	return reply
+}
+
+// setVoting switches the skip and next votes: "on"/"off" (вкл/выкл) for both, or for one of "skip"
+// (пропуск) and "next" (следующий). Without arguments it says how they stand.
+func (b *Bot) setVoting(ctx context.Context, args []string) (string, error) {
+	var on *bool
+	var kinds []string
+	for _, a := range args {
+		switch strings.ToLower(a) {
+		case "on", "вкл", "включить":
+			t := true
+			on = &t
+		case "off", "выкл", "выключить":
+			f := false
+			on = &f
+		case "skip", "пропуск":
+			kinds = append(kinds, "skip")
+		case "next", "vote", "следующий":
+			kinds = append(kinds, "next")
+		default:
+			return "команда: !голосования вкл|выкл [пропуск|следующий]", nil
+		}
+	}
+	if on == nil {
+		return b.api.VotingLine(ctx)
+	}
+	if len(kinds) == 0 {
+		kinds = []string{"skip", "next"}
+	}
+	return b.api.SetVotingFlags(ctx, kinds, *on)
 }
 
 // allow limits how often one user can trigger the bot.

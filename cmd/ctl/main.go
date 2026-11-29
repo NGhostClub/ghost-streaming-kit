@@ -13,6 +13,7 @@ import (
 	"net/http"
 	neturl "net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -38,6 +39,7 @@ const usage = `usage: ctl [-socket PATH | -url URL -token TOKEN] <command>
   playlists remove <name> <item>...
   playlists delete <name>
   playlists activate <name>   play it from the top once the current item ends
+  playlists options <name> [skip=on|off] [next=on|off]   switch skip and next votes off for a playlist (series, cartoons)
   credits start|end           mark credits at the current position of the playing item
   credits skip                skip past the credits the playing item is in
   votes                       what is being voted on, with the tallies
@@ -45,6 +47,7 @@ const usage = `usage: ctl [-socket PATH | -url URL -token TOKEN] <command>
   vote next|playlist <candidate> <platform> <user>   candidate: its number, id or name
   vote playlist open [-d 30m] [name...]        put playlists to a vote (default: all inactive ones)
   vote playlist close                          end it now and apply the result
+  vote flags [skip=on|off] [next=on|off]       switch the skip and next votes
   settings                    show the voting settings
   settings set key=value...   e.g. skip.enabled=true skip.window=5m next.candidates=7
   outputs                     how each Output is doing
@@ -340,9 +343,11 @@ func (c *client) playlists(args []string, stdin io.Reader) error {
 		}
 		var out struct {
 			Playlists []struct {
-				Name   string
-				Items  int
-				Active bool
+				Name       string
+				Items      int
+				Active     bool
+				NoSkipVote bool `json:"no_skip_vote"`
+				NoNextVote bool `json:"no_next_vote"`
 			}
 		}
 		if err := json.Unmarshal(raw, &out); err != nil {
@@ -353,7 +358,18 @@ func (c *client) playlists(args []string, stdin io.Reader) error {
 			if p.Active {
 				mark = "*"
 			}
-			fmt.Fprintf(c.out, "%s %s (%d items)\n", mark, p.Name, p.Items)
+			note := ""
+			if p.NoSkipVote || p.NoNextVote {
+				var off []string
+				if p.NoSkipVote {
+					off = append(off, "skip")
+				}
+				if p.NoNextVote {
+					off = append(off, "next")
+				}
+				note = "  [no " + strings.Join(off, "/") + " vote]"
+			}
+			fmt.Fprintf(c.out, "%s %s (%d items)%s\n", mark, p.Name, p.Items, note)
 		}
 		return nil
 	case len(args) == 2 && args[0] == "show":
@@ -387,6 +403,16 @@ func (c *client) playlists(args []string, stdin io.Reader) error {
 			return c.call("POST", path(args[1], "/items"), body)
 		}
 		return c.call("POST", path(args[1], "/remove"), body)
+	case len(args) >= 3 && args[0] == "options":
+		// "skip=off" means: no skip votes while this playlist plays
+		body, err := onOffArgs(args[2:], map[string]string{"skip": "no_skip_vote", "next": "no_next_vote"})
+		if err != nil {
+			return err
+		}
+		for k, on := range body {
+			body[k] = !on
+		}
+		return c.call("PUT", path(args[1], "/options"), body)
 	case len(args) == 2 && args[0] == "delete":
 		return c.call("DELETE", path(args[1]), nil)
 	case len(args) == 2 && args[0] == "activate":
@@ -423,8 +449,36 @@ func (c *client) outputs() error {
 	return nil
 }
 
+func onOffArgs(args []string, names map[string]string) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, a := range args {
+		k, v, ok := strings.Cut(a, "=")
+		field, known := names[k]
+		if !ok || !known || (v != "on" && v != "off") {
+			return nil, fmt.Errorf("%q: want one of %s as name=on|off", a, strings.Join(sortedKeys(names), ", "))
+		}
+		out[field] = v == "on"
+	}
+	return out, nil
+}
+
+func sortedKeys(m map[string]string) []string {
+	var ks []string
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
 func (c *client) vote(args []string) error {
 	switch {
+	case len(args) >= 2 && args[0] == "flags":
+		body, err := onOffArgs(args[1:], map[string]string{"skip": "skip", "next": "next"})
+		if err != nil {
+			return err
+		}
+		return c.call("POST", "/votes/flags", body)
 	case len(args) == 4 && args[0] == "skip":
 		return c.call("POST", "/votes/skip", map[string]string{"choice": args[1], "platform": args[2], "user": args[3]})
 	case len(args) == 4 && (args[0] == "next" || args[0] == "playlist") && args[1] != "open" && args[1] != "close":

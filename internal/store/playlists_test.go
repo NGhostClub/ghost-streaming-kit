@@ -66,3 +66,34 @@ func TestPlaylists(t *testing.T) {
 		t.Fatalf("deleted playlist kept items: %v", got)
 	}
 }
+
+func TestPlaylistOptionsSurviveReplacingTheItems(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, _ := store.Open(path)
+	s.PutPlaylist(ctx, "anime", []string{"a"})
+	if got, err := s.PlaylistOptions(ctx, "anime"); err != nil || len(got) != 0 {
+		t.Fatalf("fresh options = %q err %v", got, err)
+	}
+	if err := s.SetPlaylistOptions(ctx, "anime", []byte(`{"no_skip_vote":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	s.PutPlaylist(ctx, "anime", []string{"a", "b"}) // editing the items must not reset the options
+	s.Close()
+
+	s, _ = store.Open(path)
+	defer s.Close()
+	if got, _ := s.PlaylistOptions(ctx, "anime"); string(got) != `{"no_skip_vote":true}` {
+		t.Fatalf("options = %q", got)
+	}
+	list, _ := s.ListPlaylists(ctx)
+	if len(list) != 1 || string(list[0].Options) != `{"no_skip_vote":true}` {
+		t.Fatalf("list = %+v", list)
+	}
+	if err := s.SetPlaylistOptions(ctx, "nope", []byte(`{}`)); !errors.Is(err, store.ErrNoPlaylist) {
+		t.Fatalf("unknown playlist: %v", err)
+	}
+	if _, err := s.PlaylistOptions(ctx, "nope"); !errors.Is(err, store.ErrNoPlaylist) {
+		t.Fatalf("unknown playlist: %v", err)
+	}
+}

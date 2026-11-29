@@ -190,6 +190,24 @@ func TestSwitchingTheFlagOffClosesAnOpenVoteAndOnAppliesFromTheNextItem(t *testi
 	}
 }
 
+func TestRestrictionsSwitchVotesOffAndLeaveTheRest(t *testing.T) {
+	s := voting.DefaultSettings()
+	s.Skip.Enabled, s.Next.Enabled = true, true
+	got := voting.Restrictions{NoSkipVote: true}.Apply(s)
+	if got.Skip.Enabled || !got.Next.Enabled || got.Skip.MinVotes != s.Skip.MinVotes {
+		t.Fatalf("no skip vote: %+v", got)
+	}
+	if got := (voting.Restrictions{NoSkipVote: true, NoNextVote: true}).Apply(s); got.Skip.Enabled || got.Next.Enabled {
+		t.Fatalf("both off: %+v", got)
+	}
+	if got := (voting.Restrictions{}).Apply(s); got != s {
+		t.Fatalf("no restrictions must change nothing: %+v", got)
+	}
+	if s.Skip.Enabled != true {
+		t.Fatal("Apply must not modify its argument")
+	}
+}
+
 func TestSettingsDefaultsAndValidation(t *testing.T) {
 	s := voting.Settings{}.WithDefaults()
 	if s.Skip.MinVotes != 3 || s.Skip.Decay != 0.8 || time.Duration(s.Skip.Window) != 10*time.Minute || s.Next.Candidates != 5 || s.Skip.Enabled {
@@ -206,6 +224,7 @@ func TestSettingsDefaultsAndValidation(t *testing.T) {
 		"one candidate":  func(s *voting.Settings) { s.Next.Candidates = 1 },
 		"eleven":         func(s *voting.Settings) { s.Next.Candidates = 11 },
 		"negative close": func(s *voting.Settings) { s.Next.CloseBefore = -1 },
+		"no open before": func(s *voting.Settings) { s.Next.OpenBefore = -1 },
 	} {
 		bad := s
 		mod(&bad)

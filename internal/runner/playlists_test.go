@@ -19,6 +19,7 @@ import (
 	"github.com/NGhostClub/ghost-streaming-kit/internal/library"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/runner"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/store"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/voting"
 )
 
 type plRig struct {
@@ -203,5 +204,34 @@ func waitFor(t *testing.T, cond func() bool) {
 			t.Fatal("timed out")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestPlaylistOptionsFollowTheActivePlaylist(t *testing.T) {
+	ctx := context.Background()
+	r := newPlRig(t, "a.mkv")
+	if err := r.pl.Put(ctx, "anime", []string{"b.mkv"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.pl.SetOptions(ctx, "anime", voting.Restrictions{NoSkipVote: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.pl.ActiveRestrictions(ctx); err != nil || got != (voting.Restrictions{}) {
+		t.Fatalf("main is active: restrictions = %+v err %v, want none", got, err)
+	}
+	if err := r.pl.Activate(ctx, "anime"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := r.pl.ActiveRestrictions(ctx); !got.NoSkipVote || got.NoNextVote {
+		t.Fatalf("anime is active: restrictions = %+v", got)
+	}
+	list, _ := r.pl.List(ctx)
+	for _, p := range list {
+		if p.Name == "anime" && !p.Restrictions.NoSkipVote {
+			t.Fatalf("list = %+v, want the restriction shown", list)
+		}
+	}
+	if err := r.pl.SetOptions(ctx, "nope", voting.Restrictions{}); !errors.Is(err, store.ErrNoPlaylist) {
+		t.Fatalf("unknown playlist: %v", err)
 	}
 }

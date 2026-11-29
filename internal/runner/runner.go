@@ -268,8 +268,13 @@ func votingConfig(ctx context.Context, cfg config.Config, st *store.Store, plays
 			log.Error("saving state", "key", key, "err", err)
 		}
 	}
+	restrictions, err := plays.ActiveRestrictions(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return &core.VotingConfig{
 		Settings:     settings,
+		Restrictions: restrictions,
 		Chance:       chance,
 		SaveChance:   func(c float64) { put(chanceKey, c) },
 		SaveSettings: func(s voting.Settings) { put(settingsKey, s) },

@@ -102,6 +102,7 @@ func (a *API) SkipCredits(ctx context.Context) error {
 }
 
 type choiceVote struct {
+	Enabled    bool
 	Open       bool
 	Candidates []struct {
 		N     int
@@ -119,6 +120,35 @@ type votesDoc struct {
 	}
 	Next, Playlist choiceVote
 	Notice         string
+}
+
+func onOff(v bool) string {
+	if v {
+		return "вкл"
+	}
+	return "выкл"
+}
+
+// VotingLine says whether the skip and next votes are switched on.
+func (a *API) VotingLine(ctx context.Context) (string, error) {
+	var v votesDoc
+	if err := a.do(ctx, "GET", "/votes", nil, &v); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("голосования: пропуск %s, следующий фильм %s", onOff(v.Skip.Enabled), onOff(v.Next.Enabled)), nil
+}
+
+// SetVotingFlags switches the named votes ("skip", "next") and says how they stand now.
+func (a *API) SetVotingFlags(ctx context.Context, kinds []string, on bool) (string, error) {
+	body := map[string]bool{}
+	for _, k := range kinds {
+		body[k] = on
+	}
+	var out struct{ Skip, Next bool }
+	if err := a.do(ctx, "POST", "/votes/flags", body, &out); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("голосования: пропуск %s, следующий фильм %s (с следующего фильма)", onOff(out.Skip), onOff(out.Next)), nil
 }
 
 func (c choiceVote) line() string {
@@ -140,10 +170,10 @@ func (a *API) VotesLine(ctx context.Context) (string, error) {
 		parts = append(parts, fmt.Sprintf("пропуск: %d/%d за, %d против, шанс %.0f%% (!skip / !stay)", v.Skip.For, v.Skip.MinVotes, v.Skip.Against, v.Skip.Chance*100))
 	}
 	if v.Next.Open {
-		parts = append(parts, "следующий (!next N): "+v.Next.line())
+		parts = append(parts, "следующий (!vote N): "+v.Next.line())
 	}
 	if v.Playlist.Open {
-		parts = append(parts, "плейлист (!pl N): "+v.Playlist.line())
+		parts = append(parts, "плейлист (!nextpl N): "+v.Playlist.line())
 	}
 	if len(parts) == 0 {
 		return "сейчас ничего не голосуем", nil

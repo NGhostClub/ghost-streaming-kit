@@ -40,7 +40,7 @@ func TestLineFor(t *testing.T) {
 		"skip passed":        {vote("skip", "passed", func(e *Event) { e.Vote.Passed, e.Vote.Skipped, e.Vote.For, e.Vote.Chance = true, true, 3, 0.8 }), "прошло (3 за, шанс 80%): пропускаем"},
 		"skip roll failed":   {vote("skip", "passed", func(e *Event) { e.Vote.Passed, e.Vote.For, e.Vote.Chance = true, 3, 0.5 }), "шанс 50% не сработал"},
 		"skip cast":          {vote("skip", "cast", nil), ""},
-		"next opened":        {vote("next", "opened", nil), "Выбираем следующий фильм. следующий (!next N): 1) A (0)  2) B (0)"},
+		"next opened":        {vote("next", "opened", nil), "Выбираем следующий фильм. следующий (!vote N): 1) A (0)  2) B (0)"},
 		"next winner":        {vote("next", "winner", func(e *Event) { e.Vote.Winner = "Heat" }), "Следующим будет: Heat"},
 		"playlist winner":    {vote("playlist", "winner", func(e *Event) { e.Vote.Winner = "horror" }), "Выбран плейлист: horror"},
 		"playlist no winner": {vote("playlist", "winner", nil), ""},

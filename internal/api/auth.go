@@ -34,6 +34,8 @@ const (
 	CmdVoteManage  Command = "votemanage" // open or close a playlist vote
 	CmdCreditsSkip Command = "creditsskip"
 	CmdSettings    Command = "settings"
+	// CmdVoteFlags switches the skip and next votes on or off (the chat bot's admin command).
+	CmdVoteFlags Command = "voteflags"
 )
 
 // Principal is who is calling. Local is true only for the unix socket: Commands that change
@@ -89,6 +91,7 @@ func DefaultMatrix() Matrix {
 		CmdVoteManage:  {Admin, Moderator},
 		CmdCreditsSkip: {Admin, Moderator},
 		CmdSettings:    {Admin},
+		CmdVoteFlags:   {Admin, Moderator},
 	}
 }
 

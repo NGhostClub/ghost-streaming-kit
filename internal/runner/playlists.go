@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -12,6 +14,7 @@ import (
 	"github.com/NGhostClub/ghost-streaming-kit/internal/engine"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/library"
 	"github.com/NGhostClub/ghost-streaming-kit/internal/store"
+	"github.com/NGhostClub/ghost-streaming-kit/internal/voting"
 )
 
 const activeKey = "active_playlist"
@@ -47,7 +50,7 @@ func (p *Playlists) List(ctx context.Context) ([]api.PlaylistInfo, error) {
 	}
 	out := make([]api.PlaylistInfo, 0, len(list))
 	for _, pl := range list {
-		out = append(out, api.PlaylistInfo{Name: pl.Name, Items: pl.Items, Active: pl.Name == active})
+		out = append(out, api.PlaylistInfo{Name: pl.Name, Items: pl.Items, Active: pl.Name == active, Restrictions: decodeOptions(pl.Options)})
 	}
 	return out, nil
 }
@@ -147,6 +150,44 @@ func (p *Playlists) save(ctx context.Context, name string, ids []string) error {
 	return p.Channel.ReplacePlaylist(ctx, p.items(ctx, ids))
 }
 
+func decodeOptions(raw []byte) voting.Restrictions {
+	var r voting.Restrictions
+	if len(raw) > 0 {
+		json.Unmarshal(raw, &r)
+	}
+	return r
+}
+
+// Options says which votes the playlist switches off while it is active.
+func (p *Playlists) Options(ctx context.Context, name string) (voting.Restrictions, error) {
+	raw, err := p.Store.PlaylistOptions(ctx, name)
+	return decodeOptions(raw), err
+}
+
+// SetOptions changes what the playlist forbids; for the active playlist it applies from the next Item.
+func (p *Playlists) SetOptions(ctx context.Context, name string, r voting.Restrictions) error {
+	raw, _ := json.Marshal(r)
+	if err := p.Store.SetPlaylistOptions(ctx, name, raw); err != nil {
+		return err
+	}
+	if active, err := p.Active(ctx); err != nil || active != name {
+		return err
+	}
+	if err := p.Channel.SetRestrictions(ctx, r); err != nil && !errors.Is(err, core.ErrVotingOff) {
+		return err
+	}
+	return nil
+}
+
+// ActiveRestrictions are the restrictions of the active playlist (none when there is none).
+func (p *Playlists) ActiveRestrictions(ctx context.Context) (voting.Restrictions, error) {
+	active, err := p.Active(ctx)
+	if err != nil || active == "" {
+		return voting.Restrictions{}, err
+	}
+	return p.Options(ctx, active)
+}
+
 func (p *Playlists) Delete(ctx context.Context, name string) error {
 	if active, err := p.Active(ctx); err != nil {
 		return err
@@ -165,6 +206,11 @@ func (p *Playlists) Activate(ctx context.Context, name string) error {
 	}
 	if err := p.Store.Put(ctx, activeKey, name); err != nil {
 		return err
+	}
+	if r, err := p.Options(ctx, name); err == nil {
+		if err := p.Channel.SetRestrictions(ctx, r); err != nil && !errors.Is(err, core.ErrVotingOff) {
+			return err
+		}
 	}
 	return p.Channel.SetPlaylist(ctx, p.items(ctx, ids))
 }

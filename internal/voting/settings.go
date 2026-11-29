@@ -40,6 +40,8 @@ type NextSettings struct {
 	// CloseBefore is how long before the end of the Item the vote closes (credits start earlier
 	// when the Item has an open-ended credits segment).
 	CloseBefore Duration `yaml:"close_before" json:"close_before"`
+	// OpenBefore is how long before it closes the vote opens; the Skip Vote of the Item ends then.
+	OpenBefore Duration `yaml:"open_before" json:"open_before"`
 }
 
 type Settings struct {
@@ -50,7 +52,7 @@ type Settings struct {
 func DefaultSettings() Settings {
 	return Settings{
 		Skip: SkipSettings{Window: Duration(10 * time.Minute), MinVotes: 3, Ratio: 0.6, Decay: 0.8, Floor: 0.1, Recovery: 0.1},
-		Next: NextSettings{Candidates: 5, CloseBefore: Duration(30 * time.Second)},
+		Next: NextSettings{Candidates: 5, CloseBefore: Duration(30 * time.Second), OpenBefore: Duration(10 * time.Minute)},
 	}
 }
 
@@ -82,6 +84,9 @@ func (s Settings) WithDefaults() Settings {
 	if s.Next.CloseBefore == 0 {
 		s.Next.CloseBefore = d.Next.CloseBefore
 	}
+	if s.Next.OpenBefore == 0 {
+		s.Next.OpenBefore = d.Next.OpenBefore
+	}
 	return s
 }
 
@@ -105,6 +110,8 @@ func (s Settings) Validate() error {
 		return fmt.Errorf("next.candidates must be 2 to 10")
 	case s.Next.CloseBefore < 0:
 		return fmt.Errorf("next.close_before cannot be negative")
+	case s.Next.OpenBefore <= 0:
+		return fmt.Errorf("next.open_before must be positive")
 	}
 	return nil
 }
@@ -113,4 +120,22 @@ func (s Settings) Validate() error {
 type Voter struct {
 	Platform string `json:"platform"`
 	ID       string `json:"id"`
+}
+
+// Restrictions are what the active playlist forbids: a series or cartoons playlist, where skipping
+// an episode or choosing the next one makes no sense, switches those votes off.
+type Restrictions struct {
+	NoSkipVote bool `json:"no_skip_vote"`
+	NoNextVote bool `json:"no_next_vote"`
+}
+
+// Apply returns the settings with the restrictions applied.
+func (r Restrictions) Apply(s Settings) Settings {
+	if r.NoSkipVote {
+		s.Skip.Enabled = false
+	}
+	if r.NoNextVote {
+		s.Next.Enabled = false
+	}
+	return s
 }

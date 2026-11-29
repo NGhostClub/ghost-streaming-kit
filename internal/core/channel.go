@@ -115,14 +115,18 @@ type Channel struct {
 	subs     map[chan Event]struct{}
 	overlay  string // text last sent to the engine
 
-	skip        *voting.SkipVote
-	nextVote    *voting.NextVote
-	plVote      voting.PlaylistVote
-	settings    voting.Settings
-	cutShort    bool // the current Item was ended early by a skip (so it earns no Skip Chance)
-	reload      bool // the engine is restarting the current Item (credits skip), not starting a new one
-	notice      string
-	noticeUntil time.Time
+	skip                    *voting.SkipVote
+	nextVote                *voting.NextVote
+	plVote                  voting.PlaylistVote
+	settings                voting.Settings
+	restrict                voting.Restrictions // what the active playlist forbids
+	nextArmed               bool                // a Next Vote is scheduled for the playing Item
+	nextOpenAt, nextCloseAt time.Time
+	nextItem                engine.Item
+	cutShort                bool // the current Item was ended early by a skip (so it earns no Skip Chance)
+	reload                  bool // the engine is restarting the current Item (credits skip), not starting a new one
+	notice                  string
+	noticeUntil             time.Time
 }
 
 func New(cfg Config, eng engine.Engine, clk clock.Clock) *Channel {
@@ -160,8 +164,10 @@ func (c *Channel) initVoting() {
 	if rnd == nil {
 		rnd = rand.Float64
 	}
-	c.skip = voting.NewSkipVote(c.settings.Skip, chance, rnd)
-	c.nextVote = voting.NewNextVote(c.settings.Next)
+	c.restrict = v.Restrictions
+	eff := c.restrict.Apply(c.settings)
+	c.skip = voting.NewSkipVote(eff.Skip, chance, rnd)
+	c.nextVote = voting.NewNextVote(eff.Next)
 }
 
 // Run owns the Channel until ctx is cancelled.

@@ -34,6 +34,7 @@ type Channel interface {
 	ClosePlaylistVote(ctx context.Context) error
 	VotingSettings(ctx context.Context) (voting.Settings, error)
 	SetVotingSettings(ctx context.Context, s voting.Settings) error
+	SetVotingFlags(ctx context.Context, skip, next *bool) (voting.Settings, error)
 }
 
 // Credits is the part of the Library the API writes to (mark-credits).
@@ -48,9 +49,10 @@ var (
 )
 
 type PlaylistInfo struct {
-	Name   string
-	Items  int
-	Active bool
+	Name         string
+	Items        int
+	Active       bool
+	Restrictions voting.Restrictions
 }
 
 // Playlists are the Channel's named playlists; one of them is active.
@@ -63,6 +65,8 @@ type Playlists interface {
 	Delete(ctx context.Context, name string) error
 	Activate(ctx context.Context, name string) error
 	Active(ctx context.Context) (string, error)
+	Options(ctx context.Context, name string) (voting.Restrictions, error)
+	SetOptions(ctx context.Context, name string, r voting.Restrictions) error
 }
 
 // Catalog is read access to the Library.
@@ -147,6 +151,7 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 	route("POST /playlists/{name}/remove", CmdPlaylist, s.changePlaylist(func(pl Playlists) func(context.Context, string, []string) error { return pl.Remove }))
 	route("DELETE /playlists/{name}", CmdPlaylist, s.deletePlaylist)
 	route("POST /playlists/{name}/activate", CmdPlaylist, s.activatePlaylist)
+	route("PUT /playlists/{name}/options", CmdPlaylist, s.putOptions)
 	route("POST /credits", CmdCredits, s.credits)
 	route("POST /credits/skip", CmdCreditsSkip, s.skipCredits)
 	route("GET /votes", CmdStatus, s.votes)
@@ -155,6 +160,7 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 	route("POST /votes/playlist", CmdVote, s.voteChoice("playlist"))
 	route("POST /votes/playlist/open", CmdVoteManage, s.openPlaylistVote)
 	route("POST /votes/playlist/close", CmdVoteManage, s.closePlaylistVote)
+	route("POST /votes/flags", CmdVoteFlags, s.voteFlags)
 	route("GET /settings", CmdSettings, s.getSettings)
 	route("PUT /settings", CmdSettings, s.putSettings)
 	route("GET /tokens", CmdTokens, s.listTokens)
@@ -444,13 +450,15 @@ func (s *Server) listPlaylists(w http.ResponseWriter, r *http.Request, _ Princip
 		return
 	}
 	type pj struct {
-		Name   string `json:"name"`
-		Items  int    `json:"items"`
-		Active bool   `json:"active"`
+		Name       string `json:"name"`
+		Items      int    `json:"items"`
+		Active     bool   `json:"active"`
+		NoSkipVote bool   `json:"no_skip_vote"`
+		NoNextVote bool   `json:"no_next_vote"`
 	}
 	out := make([]pj, 0, len(list))
 	for _, p := range list {
-		out = append(out, pj{p.Name, p.Items, p.Active})
+		out = append(out, pj{p.Name, p.Items, p.Active, p.Restrictions.NoSkipVote, p.Restrictions.NoNextVote})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"playlists": out})
 }
@@ -713,13 +721,14 @@ type choiceJSON struct {
 }
 
 type choiceVoteJSON struct {
+	Enabled    bool         `json:"enabled"`
 	Open       bool         `json:"open"`
 	CloseAt    *time.Time   `json:"close_at,omitempty"`
 	Candidates []choiceJSON `json:"candidates"`
 }
 
 func toChoice(st voting.ChoiceStatus) choiceVoteJSON {
-	out := choiceVoteJSON{Open: st.Open, Candidates: []choiceJSON{}}
+	out := choiceVoteJSON{Enabled: st.Enabled, Open: st.Open, Candidates: []choiceJSON{}}
 	if st.Open {
 		t := st.CloseAt
 		out.CloseAt = &t
@@ -926,4 +935,41 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request, p Principal
 	}
 	s.Logger.Info("voting settings changed", "by", p.Name)
 	s.getSettings(w, r, p)
+}
+
+// putOptions switches votes off or on again for a playlist; fields left out stay as they are.
+func (s *Server) putOptions(w http.ResponseWriter, r *http.Request, p Principal) {
+	name := r.PathValue("name")
+	cur, err := s.Playlists.Options(r.Context(), name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if !decode(w, r, &cur) {
+		return
+	}
+	if err := s.Playlists.SetOptions(r.Context(), name, cur); err != nil {
+		fail(w, err)
+		return
+	}
+	s.Logger.Info("playlist options changed", "by", p.Name, "playlist", name, "options", cur)
+	writeJSON(w, http.StatusOK, cur)
+}
+
+// voteFlags switches the skip and next votes on or off without touching any other setting.
+func (s *Server) voteFlags(w http.ResponseWriter, r *http.Request, p Principal) {
+	var body struct {
+		Skip *bool `json:"skip"`
+		Next *bool `json:"next"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	set, err := s.Channel.SetVotingFlags(r.Context(), body.Skip, body.Next)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	s.Logger.Info("voting flags changed", "by", p.Name, "skip", set.Skip.Enabled, "next", set.Next.Enabled)
+	writeJSON(w, http.StatusOK, map[string]bool{"skip": set.Skip.Enabled, "next": set.Next.Enabled})
 }
