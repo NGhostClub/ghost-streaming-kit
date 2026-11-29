@@ -60,8 +60,10 @@ Order follows risk and dependency. Each milestone ends with tests and one commit
 - Not here: Twitch/Discord/Telegram adapters (the core takes any `bot.Chat`), a command to open a Playlist Vote from chat, points.
 
 ## M7 Deploy
-- Ansible: runner role (user, directories, read-only NTFS mount of the archive, systemd unit, config), later Docker/MediaMTX.
-- Done: runner installed and started on the homelab by the playbook.
+- Done, services: `deploy/systemd/` holds two systemd **user** units (`cinema-runner`, `cinema-bot`), the two wrapper scripts they start (they load the secrets from mode-600 files and `exec` the binary) and `install.sh`, which installs them under `~/.config/systemd/user`, enables lingering (so they start at boot without a login; needed no root here), stops hand-started copies and enables the units. Restart policy: always, every 5 s, no start limit; the units use `KillMode=control-group` so a crash leaves no stray ffmpeg; the harmless "Resumed reading" ffmpeg warning is filtered from the journal. Checked on the homelab: both units start, the stream runs, and `kill -9` of the runner brings it back within about 5 s on the same episode with the Output reconnected.
+- Daily use (on the server): `systemctl --user status cinema-runner cinema-bot`; logs `journalctl --user -u cinema-runner -f` (and `-u cinema-bot`); `systemctl --user restart cinema-runner`; stop with `systemctl --user stop cinema-bot cinema-runner`. Updating a binary: copy the new one next to the old as `bin/<name>.new`, `mv` it over, restart the unit (a running binary cannot be overwritten in place).
+- Layout on the host: binaries in `~/cinema/bin`, channel files in `~/cinema/main` (`channel.yaml`, `bot.yaml`, `bot.env`), Library `~/cinema/library.db`, secrets in `~/.cinema-stream.env` (stream address with key) and `~/.cinema-bot.env` (GoodGame chat token). The archive is `/mnt/archive` (ext4, filled by the files session).
+- Not yet: a full reboot test, an Ansible role for the runner (the units are installed by `install.sh`), log rotation of the encoder's own stderr beyond the journal, and a written start-up guide.
 
 ## M8 Portal (separate task, after the core)
 - Own grill-confirmed design in PORTAL.md: Go binary + MediaMTX + Caddy, OAuth, Uplink, viewer UI.
