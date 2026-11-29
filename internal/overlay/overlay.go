@@ -38,9 +38,13 @@ func top(s core.Status) string {
 		next = "next: " + clip(s.Next.Title)
 	}
 	// what does not fit goes in this order: the next title, then the length of the playing title
+	place := ""
+	if s.PlaylistIndex > 0 {
+		place = fmt.Sprintf(" (%d/%d)", s.PlaylistIndex, s.PlaylistLen)
+	}
 	for _, title := range []int{maxTitle, 36, minTitle} {
 		for _, withNext := range []bool{true, false} {
-			parts := []string{clipTo(s.Current.Title, title), timing}
+			parts := []string{clipTo(s.Current.Title, title) + place, timing}
 			if withNext && next != "" {
 				parts = append(parts, next)
 			}
@@ -49,7 +53,7 @@ func top(s core.Status) string {
 			}
 		}
 	}
-	return cut(strings.Join([]string{clipTo(s.Current.Title, minTitle), timing}, "  |  "))
+	return cut(strings.Join([]string{clipTo(s.Current.Title, minTitle) + place, timing}, "  |  "))
 }
 
 // cut shortens a line to maxLine characters.

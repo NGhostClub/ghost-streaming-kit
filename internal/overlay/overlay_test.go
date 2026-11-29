@@ -93,3 +93,16 @@ func TestTheTopLineAlwaysFitsAndKeepsWhatMatters(t *testing.T) {
 		t.Errorf("short line = %q", got)
 	}
 }
+
+func TestThePlaylistPlaceFollowsTheTitleAndSurvivesClipping(t *testing.T) {
+	cur := &engine.Item{Title: "Friends S01E01", Duration: time.Minute}
+	got := overlay.NowPlaying(core.Status{Current: cur, PlaylistIndex: 9, PlaylistLen: 63}).Text
+	if got != "Friends S01E01 (9/63)  |  0:00 / 1:00" {
+		t.Fatalf("top = %q", got)
+	}
+	long := &engine.Item{Title: strings.Repeat("ж", 80), Duration: time.Minute}
+	got = overlay.NowPlaying(core.Status{Current: long, PlaylistIndex: 137, PlaylistLen: 180, Next: &engine.Item{Title: "Next"}}).Text
+	if !strings.Contains(got, "…) ") && !strings.Contains(got, "… (137/180)") || len([]rune(got)) > 80 {
+		t.Fatalf("top = %q, want the clipped title with its place, within 80", got)
+	}
+}

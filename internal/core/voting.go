@@ -344,8 +344,8 @@ func (c *Channel) SetRestrictions(ctx context.Context, r voting.Restrictions) er
 		if c.next != nil && c.next.fromPlaylist {
 			c.next.restrict = &r
 		}
-		if c.loadRestrict != nil {
-			c.loadRestrict = &r
+		if c.loaded != nil && c.loaded.fromPlaylist {
+			c.loaded.restrict = &r
 		}
 		c.applySettings()
 		return nil

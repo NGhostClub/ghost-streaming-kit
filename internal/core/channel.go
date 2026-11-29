@@ -68,14 +68,16 @@ type Checkpointer interface {
 }
 
 type Status struct {
-	State     State
-	Since     time.Time
-	Current   *engine.Item
-	Position  time.Duration // where the current Item is, counted in the file
-	Next      *engine.Item
-	Queue     []engine.Item
-	LastError error
-	Votes     VoteStatus
+	State    State
+	Since    time.Time
+	Current  *engine.Item
+	Position time.Duration // where the current Item is, counted in the file
+	// PlaylistIndex and PlaylistLen place the current Item in its playlist (1-based); 0 when it came from the queue.
+	PlaylistIndex, PlaylistLen int
+	Next                       *engine.Item
+	Queue                      []engine.Item
+	LastError                  error
+	Votes                      VoteStatus
 }
 
 type EventType string
@@ -108,6 +110,7 @@ type pending struct {
 	item         engine.Item
 	fromPlaylist bool
 	restrict     *voting.Restrictions // what the Item's playlist forbids, set for Playlist Items
+	idx, size    int                  // its place in the playlist (1-based) and the playlist's length when it was picked
 }
 
 type Channel struct {
@@ -130,10 +133,11 @@ type Channel struct {
 	nextVote                *voting.NextVote
 	plVote                  voting.PlaylistVote
 	settings                voting.Settings
-	restrict                voting.Restrictions  // what the playing Item's playlist forbids
-	plRestrict              voting.Restrictions  // what the playlist Items are picked from forbids
-	loadRestrict            *voting.Restrictions // restrictions of an Item loaded without a pending one
-	nextArmed               bool                 // a Next Vote is scheduled for the playing Item
+	restrict                voting.Restrictions // what the playing Item's playlist forbids
+	plRestrict              voting.Restrictions // what the playlist Items are picked from forbids
+	loaded                  *pending            // the Item loaded without going through next
+	curIdx, curSize         int                 // place of the playing Item in its playlist (1-based); 0 when it is not from one
+	nextArmed               bool                // a Next Vote is scheduled for the playing Item
 	nextOpenAt, nextCloseAt time.Time
 	nextItem                engine.Item
 	cutShort                bool // the current Item was ended early by a skip (so it earns no Skip Chance)
@@ -251,7 +255,7 @@ func (c *Channel) begin(ctx context.Context) error {
 		}
 	}
 	if p, ok := c.pickNext(ctx); ok {
-		c.loadRestrict = p.restrict
+		c.loaded = &p
 		return c.eng.Load(ctx, p.item)
 	}
 	c.setState(Slate)
@@ -292,13 +296,19 @@ func (c *Channel) onEvent(ctx context.Context, ev engine.Event) {
 	case engine.ItemStarted:
 		it := ev.Item
 		c.st.Current = &it
-		r := c.loadRestrict
-		c.loadRestrict = nil
+		started := c.loaded
+		c.loaded = nil
 		if c.next != nil && c.next.item.ID == it.ID {
-			r = c.next.restrict
+			started = c.next
 			c.next = nil // the Item the engine held has started; any other one is still waiting
 		}
-		c.applyItemRestrictions(r)
+		c.curIdx, c.curSize = 0, 0
+		if started != nil {
+			c.applyItemRestrictions(started.restrict)
+			c.curIdx, c.curSize = started.idx, started.size
+		} else if c.pos > 0 && c.pos <= len(c.cfg.Playlist) && c.cfg.Playlist[c.pos-1].ID == it.ID {
+			c.curIdx, c.curSize = c.pos, len(c.cfg.Playlist) // resumed in the middle of the playlist
+		}
 		c.resuming = nil
 		c.setState(Playing)
 		if c.next == nil {
@@ -371,7 +381,7 @@ func (c *Channel) pickNext(ctx context.Context) (pending, bool) {
 	r := c.plRestrict
 	it := c.cfg.Playlist[c.pos]
 	c.pos++
-	return pending{item: it, fromPlaylist: true, restrict: &r}, true
+	return pending{item: it, fromPlaylist: true, restrict: &r, idx: c.pos, size: len(c.cfg.Playlist)}, true
 }
 
 // applyItemRestrictions makes the votes of the Item that just started follow its playlist.
@@ -427,7 +437,7 @@ func (c *Channel) refill(ctx context.Context) {
 	case c.st.State == Slate:
 		if p, ok := c.pickNext(ctx); ok {
 			c.setState(Starting)
-			c.loadRestrict = p.restrict
+			c.loaded = &p
 			if err := c.eng.Load(ctx, p.item); err != nil {
 				c.st.LastError = err
 			}
@@ -606,6 +616,7 @@ func (c *Channel) view() Status {
 	if c.st.Current != nil {
 		s.Position = c.eng.Status().Position
 	}
+	s.PlaylistIndex, s.PlaylistLen = c.curIdx, c.curSize
 	s.Votes = c.voteStatus()
 	return s
 }

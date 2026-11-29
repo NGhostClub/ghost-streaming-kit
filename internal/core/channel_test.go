@@ -654,3 +654,22 @@ func TestEditingAnExhaustedPlaylistDoesNotRewindIt(t *testing.T) {
 		t.Fatalf("next = %s after %d rotation calls, want m after 1", s.Next.ID, calls)
 	}
 }
+
+func TestStatusPlacesTheItemInItsPlaylist(t *testing.T) {
+	h := start(t, item("a"), item("b"), item("c"))
+	h.started("a")
+	if s, _ := h.ch.Status(h.ctx); s.PlaylistIndex != 1 || s.PlaylistLen != 3 {
+		t.Fatalf("a is %d/%d, want 1/3", s.PlaylistIndex, s.PlaylistLen)
+	}
+	h.started("b")
+	if s, _ := h.ch.Status(h.ctx); s.PlaylistIndex != 2 {
+		t.Fatalf("b is %d, want 2", s.PlaylistIndex)
+	}
+	if err := h.ch.Enqueue(h.ctx, item("q")); err != nil {
+		t.Fatal(err)
+	}
+	h.started("q")
+	if s, _ := h.ch.Status(h.ctx); s.PlaylistIndex != 0 {
+		t.Fatalf("a queued item is %d/%d, want no place", s.PlaylistIndex, s.PlaylistLen)
+	}
+}
