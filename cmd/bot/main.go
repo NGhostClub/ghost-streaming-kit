@@ -40,7 +40,7 @@ func main() {
 	}
 
 	chat := goodgame.New(goodgame.Config{Channel: channel, UserID: cfg.GoodGame.UserID, Token: cfg.GoodGame.Token, Logger: log})
-	b := bot.New(bot.Config{Platform: goodgame.Platform, Prefix: cfg.Prefix, UserCooldown: cfg.Cooldown},
+	b := bot.New(bot.Config{Platform: goodgame.Platform, Prefix: cfg.Prefix, UserCooldown: cfg.Cooldown, Logger: log},
 		&bot.API{Base: cfg.API.URL, Token: cfg.API.Token}, chat)
 	log.Info("bot started", "channel", channel, "can_write", cfg.GoodGame.UserID != 0)
 	if err := b.Run(ctx); err != nil {

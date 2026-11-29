@@ -6,6 +6,7 @@ package bot
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +37,8 @@ type Config struct {
 	UserCooldown time.Duration
 	// Now is the clock; default time.Now.
 	Now func() time.Time
+	// Logger gets one line per command heard (user id and command, never the chat text).
+	Logger *slog.Logger
 }
 
 type Bot struct {
@@ -56,6 +59,9 @@ func New(cfg Config, api *API, chat Chat) *Bot {
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	return &Bot{cfg: cfg, api: api, chat: chat, last: map[string]time.Time{}}
 }
@@ -105,6 +111,7 @@ func (b *Bot) Handle(ctx context.Context, m Message) string {
 		return ""
 	}
 	args := fields[1:]
+	b.cfg.Logger.Info("command", "user", m.UserID, "command", cmd, "streamer", m.Streamer, "moderator", m.Moderator)
 	who := Voter{Platform: m.Platform, User: m.UserID}
 	if who.Platform == "" {
 		who.Platform = b.cfg.Platform
@@ -141,6 +148,7 @@ func (b *Bot) Handle(ctx context.Context, m Message) string {
 		}
 	}
 	if err != nil {
+		b.cfg.Logger.Warn("command failed", "user", m.UserID, "command", cmd, "err", err)
 		return mention(m, explain(err))
 	}
 	return reply
