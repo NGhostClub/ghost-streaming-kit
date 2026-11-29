@@ -110,10 +110,11 @@ func authenticatedScript(f **fake) func(ctx context.Context, c *websocket.Conn, 
 		write(ctx, c, "success_auth", `{"user_id":"777","user_name":"streambot"}`)
 		(*f).read(ctx, c) // join
 		write(ctx, c, "success_join", `{"channel_id":"5","channel_name":"Miker","channel_streamer":{"id":5,"name":"Miker"},"access_rights":0}`)
-		write(ctx, c, "message", `{"channel_id":"5","user_id":100,"user_name":"Вася","user_rights":0,"text":"!skip","isStatus":false}`)
+		write(ctx, c, "message", `{"channel_id":"5","user_id":100,"user_name":"Вася","user_rights":0,"text":"!skip","isStatus":0,"message_id":1.7e12,"timestamp":1764000000,"mobile":0,"premium":0,"staff":0}`)
 		write(ctx, c, "message", `{"channel_id":"5","user_id":"5","user_name":"Miker","user_rights":20,"text":"!forceskip"}`)
 		write(ctx, c, "message", `{"channel_id":"5","user_id":31,"user_name":"Мод","user_rights":30,"text":"!титры"}`)
 		write(ctx, c, "message", `{"channel_id":"5","user_id":0,"user_name":"","user_rights":0,"text":"!skip"}`)
+		write(ctx, c, "message", `{"channel_id":"5","user_id":9,"user_name":"x","user_rights":0,"text":"!skip","isStatus":1}`)
 		write(ctx, c, "message", `{"channel_id":"5","user_id":9,"user_name":"x","user_rights":0,"text":"!skip","isStatus":true}`)
 		write(ctx, c, "message", `{"channel_id":"5","user_id":101,"user_name":"A&amp;B","user_rights":0,"text":"&lt;3 !next 2"}`)
 		for { // keep reading what the bot says

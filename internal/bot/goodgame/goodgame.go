@@ -103,12 +103,21 @@ func (f *flex) UnmarshalJSON(b []byte) error {
 
 func (f flex) int() int { n, _ := strconv.Atoi(string(f)); return n }
 
+// truthy reads a flag that real frames send as 0/1 and the docs show as true/false.
+func (f flex) truthy() bool {
+	switch strings.ToLower(string(f)) {
+	case "", "0", "false", "null":
+		return false
+	}
+	return true
+}
+
 type chatMessage struct {
 	UserID     flex   `json:"user_id"`
 	UserName   string `json:"user_name"`
 	UserRights flex   `json:"user_rights"`
 	Text       string `json:"text"`
-	IsStatus   bool   `json:"isStatus"`
+	IsStatus   flex   `json:"isStatus"`
 }
 
 type joined struct {
@@ -235,7 +244,7 @@ func (c *Chat) session(ctx context.Context, handle func(bot.Message)) error {
 			c.cfg.Logger.Info("joined chat", "channel", c.cfg.Channel, "as_guest", !authenticated)
 		case "message":
 			var m chatMessage
-			if json.Unmarshal(f.Data, &m) != nil || m.IsStatus {
+			if json.Unmarshal(f.Data, &m) != nil || m.IsStatus.truthy() {
 				continue
 			}
 			c.mu.Lock()
