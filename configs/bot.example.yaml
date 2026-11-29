@@ -1,0 +1,11 @@
+# The chat bot: viewers vote with !skip, !stay, !next N, !pl N and ask with !votes and !now;
+# the streamer and the chat's moderators also have !forceskip and !titry (skip credits).
+api:
+  url: http://127.0.0.1:8080       # the runner's api.listen
+  token: ${BOT_API_TOKEN}          # ctl token create goodgame-bot moderator
+goodgame:
+  channel: miker                   # goodgame.ru/<name>, or its numeric id
+  user_id: 123456                  # the bot's own GoodGame account (not your streamer account)
+  token: ${GG_CHAT_TOKEN}          # its chat token; leave both out to only read the chat
+prefix: "!"
+cooldown: 2s                       # least time between two commands of one viewer

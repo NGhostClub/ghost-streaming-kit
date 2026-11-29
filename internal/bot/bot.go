@@ -1,0 +1,206 @@
+// Package bot lets chat viewers use the Control API: they vote and ask what is playing, and the
+// streamer and moderators of the chat can skip. It talks to the runner as an API client with a
+// token, and to a chat platform through the Chat interface, so one bot serves any platform.
+package bot
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Message is one chat line, already tied to the platform that sent it.
+type Message struct {
+	Platform  string
+	UserID    string // stable id on the platform; votes are counted per (Platform, UserID)
+	Name      string // for replies only
+	Text      string
+	Streamer  bool // the owner of the channel
+	Moderator bool
+}
+
+// Chat is a chat platform. Run delivers messages until ctx ends, reconnecting by itself.
+type Chat interface {
+	Run(ctx context.Context, handle func(Message)) error
+	Say(ctx context.Context, text string) error
+}
+
+type Config struct {
+	Platform string
+	// Prefix starts a command; default "!".
+	Prefix string
+	// UserCooldown is the least time between two commands of one user; default 2 s.
+	UserCooldown time.Duration
+	// Now is the clock; default time.Now.
+	Now func() time.Time
+}
+
+type Bot struct {
+	cfg  Config
+	api  *API
+	chat Chat
+
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+func New(cfg Config, api *API, chat Chat) *Bot {
+	if cfg.Prefix == "" {
+		cfg.Prefix = "!"
+	}
+	if cfg.UserCooldown == 0 {
+		cfg.UserCooldown = 2 * time.Second
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return &Bot{cfg: cfg, api: api, chat: chat, last: map[string]time.Time{}}
+}
+
+// Run reads the chat and announces what happens on the Channel until ctx ends.
+func (b *Bot) Run(ctx context.Context) error {
+	go b.announce(ctx)
+	return b.chat.Run(ctx, func(m Message) {
+		if reply := b.Handle(ctx, m); reply != "" {
+			b.chat.Say(ctx, reply)
+		}
+	})
+}
+
+// command aliases: English and Russian, as chat users type them.
+var aliases = map[string]string{
+	"skip": "skip", "скип": "skip", "пропуск": "skip",
+	"stay": "stay", "нескип": "stay", "остаться": "stay",
+	"next": "next", "дальше": "next", "следующий": "next",
+	"pl": "pl", "плейлист": "pl",
+	"votes": "votes", "голоса": "votes",
+	"now": "now", "сейчас": "now",
+	"forceskip": "forceskip", "форскип": "forceskip",
+	"skipcredits": "skipcredits", "титры": "skipcredits",
+	"help": "help", "помощь": "help", "команды": "help",
+}
+
+const helpText = "!skip — за пропуск, !stay — против, !next N — за следующий фильм, !pl N — за плейлист, !votes — голосования, !now — что идет"
+
+// Handle runs one chat line and returns what to say back (empty for nothing).
+func (b *Bot) Handle(ctx context.Context, m Message) string {
+	text := strings.TrimSpace(m.Text)
+	if !strings.HasPrefix(text, b.cfg.Prefix) {
+		return ""
+	}
+	fields := strings.Fields(strings.TrimPrefix(text, b.cfg.Prefix))
+	if len(fields) == 0 {
+		return ""
+	}
+	cmd, ok := aliases[strings.ToLower(fields[0])]
+	if !ok {
+		return ""
+	}
+	if !b.allow(m) {
+		return ""
+	}
+	args := fields[1:]
+	who := Voter{Platform: m.Platform, User: m.UserID}
+	if who.Platform == "" {
+		who.Platform = b.cfg.Platform
+	}
+
+	var reply string
+	var err error
+	switch cmd {
+	case "skip", "stay":
+		choice := "for"
+		if cmd == "stay" || (len(args) > 0 && (args[0] == "against" || args[0] == "против")) {
+			choice = "against"
+		}
+		_, err = b.api.VoteSkip(ctx, who, choice)
+	case "next", "pl":
+		if len(args) != 1 {
+			return mention(m, "номер варианта: !"+fields[0]+" 2")
+		}
+		err = b.api.VoteChoice(ctx, cmd, who, args[0])
+	case "votes":
+		reply, err = b.api.VotesLine(ctx)
+	case "now":
+		reply, err = b.api.NowLine(ctx)
+	case "help":
+		return helpText
+	case "forceskip", "skipcredits":
+		if !m.Streamer && !m.Moderator {
+			return mention(m, "это для стримера и модераторов")
+		}
+		if cmd == "forceskip" {
+			err = b.api.Skip(ctx)
+		} else {
+			err = b.api.SkipCredits(ctx)
+		}
+	}
+	if err != nil {
+		return mention(m, explain(err))
+	}
+	return reply
+}
+
+// allow limits how often one user can trigger the bot.
+func (b *Bot) allow(m Message) bool {
+	key := m.Platform + "/" + m.UserID
+	now := b.cfg.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if t, ok := b.last[key]; ok && now.Sub(t) < b.cfg.UserCooldown {
+		return false
+	}
+	b.last[key] = now
+	if len(b.last) > 10000 { // forget old users instead of growing forever
+		for k, t := range b.last {
+			if now.Sub(t) > time.Minute {
+				delete(b.last, k)
+			}
+		}
+	}
+	return true
+}
+
+func mention(m Message, text string) string {
+	if m.Name == "" {
+		return text
+	}
+	return m.Name + ", " + text
+}
+
+// explain turns an API error into something a viewer understands.
+func explain(err error) string {
+	var he *HTTPError
+	if !errors.As(err, &he) {
+		return "сервер стрима сейчас недоступен"
+	}
+	switch he.Code {
+	case 403:
+		if strings.Contains(he.Message, "switched off") {
+			return "такое голосование выключено"
+		}
+		return "это действие недоступно"
+	case 404:
+		return "нет такого варианта"
+	case 409:
+		return "сейчас так нельзя: " + shortReason(he.Message)
+	case 400:
+		return "не понял команду"
+	}
+	return "ошибка " + strconv.Itoa(he.Code)
+}
+
+func shortReason(msg string) string {
+	switch {
+	case strings.Contains(msg, "no vote is open"):
+		return "голосование закрыто"
+	case strings.Contains(msg, "nothing is playing"):
+		return "ничего не играет"
+	case strings.Contains(msg, "credits"):
+		return "сейчас не титры"
+	}
+	return msg
+}

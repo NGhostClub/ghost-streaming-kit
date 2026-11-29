@@ -75,13 +75,9 @@ func (c Config) AllOutputs() []Output {
 
 var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
-// Load reads path, replaces ${NAME} with environment variables (so secrets stay out of the
-// file) and rejects unknown keys.
-func Load(path string) (Config, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return Config{}, err
-	}
+// ExpandEnv replaces ${NAME} with environment variables, so secrets stay out of config files; it
+// fails naming every variable that is not set.
+func ExpandEnv(raw []byte) ([]byte, error) {
 	var missing []string
 	raw = envRef.ReplaceAllFunc(raw, func(m []byte) []byte {
 		name := string(envRef.FindSubmatch(m)[1])
@@ -92,7 +88,19 @@ func Load(path string) (Config, error) {
 		return []byte(v)
 	})
 	if len(missing) > 0 {
-		return Config{}, fmt.Errorf("%s: environment variables not set: %v", path, missing)
+		return nil, fmt.Errorf("environment variables not set: %v", missing)
+	}
+	return raw, nil
+}
+
+// Load reads path, expands ${NAME} from the environment and rejects unknown keys.
+func Load(path string) (Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	if raw, err = ExpandEnv(raw); err != nil {
+		return Config{}, fmt.Errorf("%s: %w", path, err)
 	}
 
 	var c Config
