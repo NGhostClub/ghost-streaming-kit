@@ -177,6 +177,11 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	fanDone := make(chan struct{})
 	go func() { fan.Run(fanCtx, eng.Streams()); close(fanDone) }()
 
+	go watchStall(runCtx, func() (time.Duration, bool) {
+		st := eng.Status()
+		return st.Position, st.Current != nil
+	}, stallCheckEvery, stallLimit, stallAction(log, cancel, os.Exit))
+
 	votingCfg, err := votingConfig(ctx, cfg, st, plays, log)
 	if err != nil {
 		return err
@@ -218,6 +223,8 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	}
 	return errors.Join(runErr, closeErr)
 }
+
+var errStalled = errors.New("playback stalled")
 
 // serveAPI listens on the unix socket (admin, trusted by file permissions) and, when configured,
 // on a loopback TCP address (bearer tokens). The returned func stops both.
