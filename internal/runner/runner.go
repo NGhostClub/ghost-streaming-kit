@@ -156,7 +156,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	}
 
 	canonical, extra, specs := renditions(cfg)
-	eng, err := ffmpeg.New(ffmpeg.Config{Encode: canonical, Extra: extra, WorkDir: cfg.WorkDir, Logger: log})
+	eng, err := ffmpeg.New(ffmpeg.Config{Encode: canonical, Extra: extra, WorkDir: cfg.WorkDir, Slate: cfg.Slate, Logger: log})
 	if err != nil {
 		return err
 	}

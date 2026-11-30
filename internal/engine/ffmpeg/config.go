@@ -41,6 +41,8 @@ type Config struct {
 	Extra   []Encode
 	WorkDir string // FIFOs and the overlay file live here
 	Font    string
+	// Slate is an image shown instead of black while there is nothing to play; "" keeps black.
+	Slate string
 
 	// FFmpeg is the command (with any leading arguments) that runs ffmpeg; default {"ffmpeg"}.
 	FFmpeg []string

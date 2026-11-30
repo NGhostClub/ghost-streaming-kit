@@ -51,6 +51,8 @@ type Config struct {
 	Library string `yaml:"library"` // Library database written by ingest
 	State   string `yaml:"state"`   // this Channel's state database
 	WorkDir string `yaml:"workdir"` // FIFOs and the overlay file
+	// Slate is an image (absolute path) shown when there is nothing to play; empty means black.
+	Slate string `yaml:"slate"`
 	// Output is the shorthand for a single Output named "main"; use Outputs for several.
 	Output          string        `yaml:"output"`
 	Outputs         []Output      `yaml:"outputs"`

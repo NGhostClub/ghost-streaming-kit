@@ -66,6 +66,10 @@ func helperDecoder(args []string) {
 		os.Exit(1)
 	}
 	marker := filepath.Base(file)[0]
+	if has(args, "-frames:v") { // slate rendering: one frame
+		os.Stdout.Write(bytes.Repeat([]byte{marker}, helperW*helperH*3/2))
+		return
+	}
 	secs, _ := strconv.ParseFloat(after(args, "-t"), 64)
 	n := int(secs*helperFPS + 0.5)
 	delay, _ := time.ParseDuration(os.Getenv("HELPER_DECODER_DELAY"))

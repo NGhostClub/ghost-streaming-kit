@@ -312,3 +312,36 @@ func TestCloseIsNotHeldUpByOtherChildProcesses(t *testing.T) {
 		t.Fatalf("Close took %v: the encoder waited for a process that kept a FIFO open", took)
 	}
 }
+
+func slateEngine(t *testing.T, slate string) *Engine {
+	t.Helper()
+	eng, err := New(Config{
+		Encode:  Encode{Width: helperW, Height: helperH, FPS: helperFPS, VideoKbps: 100, Preset: "p4", AudioKbps: 64, SampleRate: helperRate},
+		WorkDir: t.TempDir(),
+		FFmpeg:  []string{os.Args[0], "-test.run=TestHelperProcess", "--"},
+		Env:     []string{"GO_WANT_HELPER=1"},
+		Slate:   slate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return eng
+}
+
+func TestSlateImageReplacesBlackFiller(t *testing.T) {
+	if got := slateEngine(t, "/media/s.png").black; len(got) != helperW*helperH*3/2 || got[0] != 's' {
+		t.Fatalf("filler frame starts with %#x (len %d), want the slate", got[0], len(got))
+	}
+}
+
+func TestBrokenSlateFallsBackToBlack(t *testing.T) {
+	if got := slateEngine(t, "/media/bad.png").black; got[0] != black {
+		t.Fatalf("filler frame starts with %#x, want black", got[0])
+	}
+}
+
+func TestNoSlateKeepsBlack(t *testing.T) {
+	if got := slateEngine(t, "").black; got[0] != black {
+		t.Fatalf("filler frame starts with %#x, want black", got[0])
+	}
+}

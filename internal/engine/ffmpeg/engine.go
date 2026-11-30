@@ -16,7 +16,7 @@ import (
 	"github.com/NGhostClub/ghost-streaming-kit/internal/engine"
 )
 
-// segment is a stretch of the program: one Item, or a short filler of black and silence.
+// segment is a stretch of the program: one Item, or a short filler of the Slate (black by default) and silence.
 // Both writers receive the same segments in the same order, so audio and video stay aligned.
 type segment struct {
 	item   engine.Item
@@ -94,8 +94,36 @@ func New(cfg Config) (*Engine, error) {
 			e.black[i] = 0x80 // neutral chroma
 		}
 	}
+	if cfg.Slate != "" {
+		if frame, err := slateFrame(&cfg); err != nil {
+			cfg.Logger.Warn("slate image not used, showing black", "path", cfg.Slate, "err", err)
+		} else {
+			e.black = frame
+		}
+	}
 	e.silence = make([]byte, cfg.Encode.audioUnitBytes())
 	return e, nil
+}
+
+// slateFrame renders the Slate image into one raw frame of the canonical encode (letterboxed).
+func slateFrame(c *Config) ([]byte, error) {
+	e := c.Encode
+	vf := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p",
+		e.Width, e.Height, e.Width, e.Height)
+	args := append(append([]string{}, c.FFmpeg[1:]...), "-hide_banner", "-loglevel", "error", "-nostdin",
+		"-i", c.Slate, "-vf", vf, "-frames:v", "1", "-f", "rawvideo", "pipe:1")
+	cmd := exec.Command(c.FFmpeg[0], args...)
+	cmd.Env = append(os.Environ(), c.Env...)
+	var stderr tail
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", err, stderr.String())
+	}
+	if len(out) != e.frameBytes() {
+		return nil, fmt.Errorf("got %d bytes, want %d", len(out), e.frameBytes())
+	}
+	return out, nil
 }
 
 // Start creates the FIFOs, starts the encoder and begins playing filler until an Item arrives.
