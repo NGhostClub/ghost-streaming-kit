@@ -276,3 +276,50 @@ func TestMasterShowsTheRotation(t *testing.T) {
 		t.Fatalf("empty master = %q", out)
 	}
 }
+
+// queueAddRun runs "queue add text" against a server whose /queue knows only the exact path "p.mkv"
+// and whose /library answers with the given search result.
+func queueAddRun(t *testing.T, search, text string) (posted []string, out, errOut string, rc int) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/queue":
+			posted = append(posted, string(b))
+			if strings.Contains(string(b), `"p.mkv"`) || strings.Contains(string(b), `"id1"`) {
+				io.WriteString(w, `{"title":"ok"}`)
+				return
+			}
+			w.WriteHeader(404)
+			io.WriteString(w, `{"error":"not found"}`)
+		case "/library":
+			io.WriteString(w, search)
+		}
+	}))
+	defer srv.Close()
+	var so, se bytes.Buffer
+	rc = run([]string{"-url", srv.URL, "-token", "cs_x", "queue", "add", text}, strings.NewReader(""), &so, &se)
+	return posted, so.String(), se.String(), rc
+}
+
+func TestQueueAddSearchesWhenThePathIsNotExact(t *testing.T) {
+	posted, _, _, rc := queueAddRun(t, `{"items":[{"id":"id1","path":"Movies/Clue (1985)/Clue (1985).avi"}],"total":1}`, "clue")
+	if rc != 0 || len(posted) != 2 || !strings.Contains(posted[1], `"id1"`) {
+		t.Fatalf("one match: rc=%d posted=%v", rc, posted)
+	}
+
+	posted, out, _, rc := queueAddRun(t, `{"items":[{"id":"1","path":"Movies/Dune (1984)/Dune (1984).avi"},{"id":"2","path":"Movies/Dune (2021)/Dune (2021).mkv"}],"total":2}`, "dune")
+	if rc != 0 || len(posted) != 1 || !strings.Contains(out, "2 matches") || !strings.Contains(out, "Dune (2021)") {
+		t.Fatalf("several: rc=%d posted=%v out=%q", rc, posted, out)
+	}
+
+	posted, _, errOut, rc := queueAddRun(t, `{"items":[],"total":0}`, "zzz")
+	if rc == 0 || len(posted) != 1 || !strings.Contains(errOut, "nothing in the Library matches") {
+		t.Fatalf("none: rc=%d posted=%v err=%q", rc, posted, errOut)
+	}
+
+	posted, _, _, rc = queueAddRun(t, `{}`, "p.mkv")
+	if rc != 0 || len(posted) != 1 {
+		t.Fatalf("exact path: rc=%d posted=%v", rc, posted)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -27,7 +28,7 @@ const usage = `usage: ctl [-socket PATH | -url URL -token TOKEN] <command>
   status                      what is playing, what is next
   skip                        skip the current item
   queue                       show the queue
-  queue add <item>            queue a Library path or id (plays right after the current item, the playlist is not touched)
+  queue add <item>            queue a Library path, id or part of the name (plays right after the current item, the playlist is not touched)
   queue pick <N>              queue the N-th item of the playing playlist
   queue remove <N>            drop the N-th queued item (numbers as in "queue")
   queue clear                 empty the queue
@@ -120,7 +121,7 @@ func (c *client) dispatch(args []string, stdin io.Reader) error {
 	case cmd == "queue" && len(rest) == 0:
 		return c.call("GET", "/queue", nil)
 	case cmd == "queue" && len(rest) == 2 && rest[0] == "add":
-		return c.call("POST", "/queue", map[string]string{"item": rest[1]})
+		return c.queueAdd(rest[1])
 	case cmd == "queue" && len(rest) == 2 && rest[0] == "pick":
 		n, err := number(rest[1])
 		if err != nil {
@@ -210,6 +211,48 @@ func (c *client) call(method, path string, body any) error {
 	return nil
 }
 
+type statusError struct {
+	code int
+	msg  string
+}
+
+func (e *statusError) Error() string { return e.msg }
+
+// queueAdd queues a Library path or id; when nothing has that name it searches the Library by text:
+// one match is queued, several are listed, none is said so.
+func (c *client) queueAdd(ref string) error {
+	err := c.call("POST", "/queue", map[string]string{"item": ref})
+	var se *statusError
+	if !errors.As(err, &se) || se.code != http.StatusNotFound {
+		return err
+	}
+	raw, ferr := c.fetch("GET", "/library?limit=10&q="+neturl.QueryEscape(ref), nil)
+	if ferr != nil {
+		return ferr
+	}
+	var out struct {
+		Items []struct{ ID, Path string }
+		Total int
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return err
+	}
+	switch {
+	case out.Total == 0:
+		return fmt.Errorf("nothing in the Library matches %q", ref)
+	case out.Total == 1:
+		return c.call("POST", "/queue", map[string]string{"item": out.Items[0].ID})
+	}
+	fmt.Fprintf(c.out, "%d matches for %q, be more precise or give the full path:\n", out.Total, ref)
+	for _, it := range out.Items {
+		fmt.Fprintln(c.out, "  "+it.Path)
+	}
+	if out.Total > len(out.Items) {
+		fmt.Fprintf(c.out, "  ... and %d more\n", out.Total-len(out.Items))
+	}
+	return nil
+}
+
 func (c *client) fetch(method, path string, body any) ([]byte, error) {
 	resp, err := c.do(method, path, body)
 	if err != nil {
@@ -223,7 +266,7 @@ func (c *client) fetch(method, path string, body any) ([]byte, error) {
 	if resp.StatusCode/100 != 2 {
 		var e struct{ Error string }
 		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
-			return nil, fmt.Errorf("%s (%d)", e.Error, resp.StatusCode)
+			return nil, &statusError{code: resp.StatusCode, msg: fmt.Sprintf("%s (%d)", e.Error, resp.StatusCode)}
 		}
 		return nil, fmt.Errorf("%s", resp.Status)
 	}
