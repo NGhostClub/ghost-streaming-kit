@@ -235,6 +235,9 @@ func (c *Channel) Run(ctx context.Context) error {
 	}
 }
 
+// resumeTail: a checkpoint this close to the end of its Item is not resumed.
+const resumeTail = 10 * time.Second
+
 // begin starts playback: from the checkpoint when there is one, else from the Playlist.
 func (c *Channel) begin(ctx context.Context) error {
 	if c.cfg.Checkpoint != nil {
@@ -245,7 +248,8 @@ func (c *Channel) begin(ctx context.Context) error {
 		} else if ok {
 			c.queue = cp.Queue
 			c.pos = max(0, min(cp.PlaylistPos, len(c.cfg.Playlist)))
-			if cp.Current != nil {
+			// resuming in the last seconds is pointless and can hang a decoder: go on to the next Item
+			if cp.Current != nil && cp.Current.Duration-cp.Offset > resumeTail {
 				it := *cp.Current
 				it.Offset = cp.Offset
 				c.resuming = &it

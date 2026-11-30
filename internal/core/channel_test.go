@@ -290,6 +290,7 @@ func waitFor(t *testing.T, cond func() bool) {
 
 func TestResumeLoadsTheSavedItemAtItsOffset(t *testing.T) {
 	cur := item("b")
+	cur.Duration = 20 * time.Minute
 	mem := &memCheckpoint{cp: &core.Checkpoint{Current: &cur, Offset: 95 * time.Second, PlaylistPos: 2, Queue: []engine.Item{item("x")}}}
 	h := startWith(t, mem, item("a"), item("b"), item("c"))
 	h.eventually("starting", func(s core.Status) bool { return s.State == core.Starting })
@@ -305,8 +306,21 @@ func TestResumeLoadsTheSavedItemAtItsOffset(t *testing.T) {
 	h.eventually("next c", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "c" })
 }
 
+func TestResumeNearTheEndGoesToTheNextItem(t *testing.T) {
+	cur := item("b")
+	cur.Duration = 20 * time.Minute
+	mem := &memCheckpoint{cp: &core.Checkpoint{Current: &cur, Offset: 20*time.Minute - 4*time.Second, PlaylistPos: 2}}
+	h := startWith(t, mem, item("a"), item("b"), item("c"))
+	h.eventually("starting", func(s core.Status) bool { return s.State == core.Starting })
+	loaded := h.eng.Loaded()
+	if len(loaded) != 1 || loaded[0].ID != "c" || loaded[0].Offset != 0 {
+		t.Fatalf("loaded = %+v, want c from the start", loaded)
+	}
+}
+
 func TestResumeFallsBackToTheStartOfTheItem(t *testing.T) {
 	cur := item("b")
+	cur.Duration = 20 * time.Minute
 	mem := &memCheckpoint{cp: &core.Checkpoint{Current: &cur, Offset: 95 * time.Second}}
 	h := startWith(t, mem, item("a"), item("b"))
 	h.eventually("starting", func(s core.Status) bool { return s.State == core.Starting })

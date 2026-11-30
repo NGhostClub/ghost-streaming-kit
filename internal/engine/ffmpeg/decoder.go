@@ -81,10 +81,35 @@ func startDecoder(c *Config, pool *sync.Pool, it engine.Item, n int64) (*decoder
 	aw.Close()
 
 	adone := make(chan struct{})
+	// Audio goes through an unbounded queue: when the video track is shorter than the audio, ffmpeg
+	// pads the tail and only closes the video pipe after the audio is read, while the encoder waits
+	// for that video. A bounded audio channel there is a deadlock.
+	q := newQueue()
+	go func() {
+		defer q.close()
+		unit := c.Encode.audioUnitBytes()
+		for {
+			buf := make([]byte, unit)
+			if _, err := io.ReadFull(ar, buf); err != nil {
+				return
+			}
+			q.push(buf)
+		}
+	}()
 	go func() {
 		defer close(adone)
 		defer close(d.audio)
-		d.pump(ar, d.audio, func() []byte { return make([]byte, c.Encode.audioUnitBytes()) }, nil, nil)
+		for {
+			buf, ok := q.pop(d.stop)
+			if !ok {
+				return
+			}
+			select {
+			case d.audio <- buf:
+			case <-d.stop:
+				return
+			}
+		}
 	}()
 	go func() {
 		defer close(d.vdone)
@@ -101,6 +126,61 @@ func startDecoder(c *Config, pool *sync.Pool, it engine.Item, n int64) (*decoder
 		close(d.exited)
 	}()
 	return d, nil
+}
+
+// queue is an unbounded FIFO of audio units; push never blocks.
+type queue struct {
+	mu     sync.Mutex
+	wake   chan struct{}
+	items  [][]byte
+	closed bool
+}
+
+func newQueue() *queue { return &queue{wake: make(chan struct{}, 1)} }
+
+func (q *queue) signal() {
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (q *queue) push(b []byte) {
+	q.mu.Lock()
+	q.items = append(q.items, b)
+	q.mu.Unlock()
+	q.signal()
+}
+
+func (q *queue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	q.signal()
+}
+
+// pop waits for the next unit; false once the queue is closed and drained, or stop is closed.
+func (q *queue) pop(stop <-chan struct{}) ([]byte, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			b := q.items[0]
+			q.items[0] = nil
+			q.items = q.items[1:]
+			q.mu.Unlock()
+			return b, true
+		}
+		closed := q.closed
+		q.mu.Unlock()
+		if closed {
+			return nil, false
+		}
+		select {
+		case <-q.wake:
+		case <-stop:
+			return nil, false
+		}
+	}
 }
 
 // pump reads whole units from r into out until EOF or stop.
