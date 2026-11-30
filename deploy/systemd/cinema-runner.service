@@ -1,13 +1,15 @@
 [Unit]
 Description=Cinema hall streaming: runner of the channel "main"
 
+# never give up restarting (the limit belongs in [Unit])
+StartLimitIntervalSec=0
+
 [Service]
 Type=simple
 ExecStart=%h/cinema/main/service-runner.sh
 # a crash or a failed start is retried every 5 s for ever; the checkpoint resumes the film
 Restart=always
 RestartSec=5
-StartLimitIntervalSec=0
 # on a stop the runner finishes the Outputs cleanly (about 2 s); anything left (ffmpeg) is killed with the unit
 TimeoutStopSec=30
 KillMode=control-group

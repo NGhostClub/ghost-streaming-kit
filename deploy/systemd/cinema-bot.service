@@ -2,12 +2,14 @@
 Description=Cinema hall streaming: GoodGame chat bot
 After=cinema-runner.service
 
+# never give up restarting (the limit belongs in [Unit])
+StartLimitIntervalSec=0
+
 [Service]
 Type=simple
 ExecStart=%h/cinema/main/service-bot.sh
 Restart=always
 RestartSec=5
-StartLimitIntervalSec=0
 TimeoutStopSec=15
 
 [Install]
