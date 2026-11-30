@@ -328,20 +328,31 @@ func slateEngine(t *testing.T, slate string) *Engine {
 	return eng
 }
 
-func TestSlateImageReplacesBlackFiller(t *testing.T) {
-	if got := slateEngine(t, "/media/s.png").black; len(got) != helperW*helperH*3/2 || got[0] != 's' {
-		t.Fatalf("filler frame starts with %#x (len %d), want the slate", got[0], len(got))
+func TestSlateShowsOnlyAfterTheChannelHasBeenIdle(t *testing.T) {
+	e := slateEngine(t, "/media/s.png")
+	if len(e.slate) != helperW*helperH*3/2 || e.slate[0] != 's' {
+		t.Fatalf("slate frame = %#x (len %d), want the image", e.slate[0], len(e.slate))
+	}
+	if got := e.fillerFrame(0); got[0] != black {
+		t.Fatalf("first filler frame %#x, want black", got[0])
+	}
+	if got := e.fillerFrame(helperFPS*2 - 1); got[0] != black {
+		t.Fatalf("filler just before the threshold %#x, want black", got[0])
+	}
+	if got := e.fillerFrame(helperFPS * 2); got[0] != 's' {
+		t.Fatalf("filler after the threshold %#x, want the slate", got[0])
 	}
 }
 
 func TestBrokenSlateFallsBackToBlack(t *testing.T) {
-	if got := slateEngine(t, "/media/bad.png").black; got[0] != black {
-		t.Fatalf("filler frame starts with %#x, want black", got[0])
+	e := slateEngine(t, "/media/bad.png")
+	if got := e.fillerFrame(1000); got[0] != black {
+		t.Fatalf("filler frame %#x, want black", got[0])
 	}
 }
 
 func TestNoSlateKeepsBlack(t *testing.T) {
-	if got := slateEngine(t, "").black; got[0] != black {
-		t.Fatalf("filler frame starts with %#x, want black", got[0])
+	if got := slateEngine(t, "").fillerFrame(1000); got[0] != black {
+		t.Fatalf("filler frame %#x, want black", got[0])
 	}
 }

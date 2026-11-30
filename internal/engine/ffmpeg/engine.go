@@ -51,6 +51,7 @@ type Engine struct {
 	closing    atomic.Bool
 
 	black, silence []byte
+	slate          []byte // raw frame shown once the channel has been idle for slateAfter; nil = black
 	pool           sync.Pool
 
 	decMu sync.Mutex
@@ -98,11 +99,23 @@ func New(cfg Config) (*Engine, error) {
 		if frame, err := slateFrame(&cfg); err != nil {
 			cfg.Logger.Warn("slate image not used, showing black", "path", cfg.Slate, "err", err)
 		} else {
-			e.black = frame
+			e.slate = frame
 		}
 	}
 	e.silence = make([]byte, cfg.Encode.audioUnitBytes())
 	return e, nil
+}
+
+// slateAfter is how long nothing must have been playing before the Slate replaces black: the
+// gaps between Items (a skip, a cold decoder) stay black and short.
+const slateAfter = 2 * time.Second
+
+// fillerFrame is the picture for the idle-th consecutive filler frame.
+func (e *Engine) fillerFrame(idle int) []byte {
+	if e.slate != nil && idle >= int(slateAfter.Seconds()*float64(e.cfg.Encode.FPS)) {
+		return e.slate
+	}
+	return e.black
 }
 
 // slateFrame renders the Slate image into one raw frame of the canonical encode (letterboxed).
@@ -463,16 +476,19 @@ func (e *Engine) writeVideo() {
 	defer e.wg.Done()
 	w := e.vout
 	var lastItem *segment
+	idle := 0 // consecutive filler frames
 	for seg := range e.segV {
 		e.playing.Store(seg)
 		if seg.filler > 0 {
 			for i := 0; i < seg.filler; i++ {
-				if _, err := w.Write(e.black); err != nil {
+				if _, err := w.Write(e.fillerFrame(idle)); err != nil {
 					return
 				}
+				idle++
 			}
 			continue
 		}
+		idle = 0
 		seg.prev, lastItem = lastItem, seg
 		if seg.dec == nil {
 			e.done(seg, true)
