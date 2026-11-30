@@ -27,8 +27,12 @@ const usage = `usage: ctl [-socket PATH | -url URL -token TOKEN] <command>
   status                      what is playing, what is next
   skip                        skip the current item
   queue                       show the queue
-  queue add <item>            queue a Library path or id
+  queue add <item>            queue a Library path or id (plays right after the current item, the playlist is not touched)
+  queue pick <N>              queue the N-th item of the playing playlist
+  queue remove <N>            drop the N-th queued item (numbers as in "queue")
+  queue clear                 empty the queue
   playlist                    show the active playlist
+  playlist goto <N> [next]    play the N-th item of the playing playlist now (with "next": after the current one); the playlist goes on after it
   playlist set <item>...      replace the active playlist ("-" reads one item per line from stdin)
   library [-q TEXT] [-flag legacy|hdr|interlaced|vfr] [-limit N] [-offset N] [-paths]   browse the Library (-paths: only the paths, all matches, for piping into: playlists set NAME -)
   library show <item>         everything known about an item
@@ -117,6 +121,26 @@ func (c *client) dispatch(args []string, stdin io.Reader) error {
 		return c.call("GET", "/queue", nil)
 	case cmd == "queue" && len(rest) == 2 && rest[0] == "add":
 		return c.call("POST", "/queue", map[string]string{"item": rest[1]})
+	case cmd == "queue" && len(rest) == 2 && rest[0] == "pick":
+		n, err := number(rest[1])
+		if err != nil {
+			return err
+		}
+		return c.call("POST", "/queue", map[string]int{"playlist_pos": n})
+	case cmd == "queue" && len(rest) == 2 && rest[0] == "remove":
+		n, err := number(rest[1])
+		if err != nil {
+			return err
+		}
+		return c.call("DELETE", "/queue/"+strconv.Itoa(n), nil)
+	case cmd == "queue" && len(rest) == 1 && rest[0] == "clear":
+		return c.call("POST", "/queue/clear", nil)
+	case cmd == "playlist" && (len(rest) == 2 || len(rest) == 3 && rest[2] == "next") && rest[0] == "goto":
+		n, err := number(rest[1])
+		if err != nil {
+			return err
+		}
+		return c.call("POST", "/playlist/goto", map[string]any{"n": n, "now": len(rest) == 2})
 	case cmd == "playlist" && len(rest) == 0:
 		return c.call("GET", "/playlist", nil)
 	case cmd == "playlist" && len(rest) >= 2 && rest[0] == "set":
@@ -204,6 +228,14 @@ func (c *client) fetch(method, path string, body any) ([]byte, error) {
 		return nil, fmt.Errorf("%s", resp.Status)
 	}
 	return raw, nil
+}
+
+func number(s string) (int, error) {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("%q is not a number from 1", s)
+	}
+	return n, nil
 }
 
 type item struct {

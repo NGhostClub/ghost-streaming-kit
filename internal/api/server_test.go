@@ -669,3 +669,32 @@ func TestPlaylistOptionsSwitchVotesOffForTheActivePlaylist(t *testing.T) {
 		t.Fatalf("unknown playlist = %d, want 404", code)
 	}
 }
+
+func TestQueueFromPlaylistPositionRemoveAndClear(t *testing.T) {
+	r := newRig(t, nil, "a.mkv", "b.mkv", "c.mkv")
+	if code, out := call(t, r.local, "POST", "/queue", "", map[string]any{"playlist_pos": 3}); code != http.StatusOK || out["id"] != library.ItemID("c.mkv") {
+		t.Fatalf("queue pos 3 = %d %v", code, out)
+	}
+	if code, _ := call(t, r.local, "POST", "/queue", "", map[string]any{"playlist_pos": 9}); code != http.StatusNotFound {
+		t.Fatalf("queue pos 9 = %d, want 404", code)
+	}
+	if code, _ := call(t, r.local, "DELETE", "/queue/7", "", nil); code != http.StatusNotFound {
+		t.Fatalf("remove 7 = %d, want 404", code)
+	}
+	if code, _ := call(t, r.local, "DELETE", "/queue/x", "", nil); code != http.StatusBadRequest {
+		t.Fatalf("remove x = %d, want 400", code)
+	}
+	if code, _ := call(t, r.local, "POST", "/queue/clear", "", nil); code != http.StatusOK {
+		t.Fatalf("clear = %d", code)
+	}
+}
+
+func TestGotoPlaylist(t *testing.T) {
+	r := newRig(t, nil, "a.mkv", "b.mkv", "c.mkv")
+	if code, out := call(t, r.local, "POST", "/playlist/goto", "", map[string]any{"n": 2}); code != http.StatusOK || out["id"] != library.ItemID("b.mkv") {
+		t.Fatalf("goto 2 = %d %v", code, out)
+	}
+	if code, _ := call(t, r.local, "POST", "/playlist/goto", "", map[string]any{"n": 8}); code != http.StatusNotFound {
+		t.Fatalf("goto 8 = %d, want 404", code)
+	}
+}

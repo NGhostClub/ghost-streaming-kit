@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -250,4 +252,98 @@ func (a *API) Events(ctx context.Context, fn func(Event)) error {
 		}
 	}
 	return sc.Err()
+}
+
+// Goto plays the n-th item of the playing playlist (now, or as the next one) and returns its title.
+func (a *API) Goto(ctx context.Context, n int, now bool) (string, error) {
+	var it struct{ Title string }
+	err := a.do(ctx, "POST", "/playlist/goto", map[string]any{"n": n, "now": now}, &it)
+	return it.Title, err
+}
+
+// QueuePick queues the n-th item of the playing playlist and returns its title.
+func (a *API) QueuePick(ctx context.Context, n int) (string, error) {
+	var it struct{ Title string }
+	err := a.do(ctx, "POST", "/queue", map[string]int{"playlist_pos": n}, &it)
+	return it.Title, err
+}
+
+func (a *API) QueueRemove(ctx context.Context, n int) error {
+	return a.do(ctx, "DELETE", "/queue/"+strconv.Itoa(n), nil, nil)
+}
+
+func (a *API) QueueClear(ctx context.Context) error {
+	return a.do(ctx, "POST", "/queue/clear", nil, nil)
+}
+
+// QueueLine says what is queued, in one chat line.
+func (a *API) QueueLine(ctx context.Context) (string, error) {
+	var q struct {
+		Next  *struct{ Title string }
+		Queue []struct{ Title string }
+	}
+	if err := a.do(ctx, "GET", "/queue", nil, &q); err != nil {
+		return "", err
+	}
+	if len(q.Queue) == 0 {
+		return "очередь пуста", nil
+	}
+	var parts []string
+	for i, it := range q.Queue {
+		parts = append(parts, fmt.Sprintf("%d) %s", i+1, it.Title))
+	}
+	return "в очереди: " + strings.Join(parts, "  "), nil
+}
+
+// QueueSearch queues the one Library item whose path or title has the text; with several matches
+// it lists the first few so the streamer can be more precise.
+func (a *API) QueueSearch(ctx context.Context, text string) (string, error) {
+	var res struct {
+		Items []struct{ ID, Title string }
+		Total int
+	}
+	if err := a.do(ctx, "GET", "/library?limit=4&q="+url.QueryEscape(text), nil, &res); err != nil {
+		return "", err
+	}
+	switch {
+	case res.Total == 0:
+		return "в библиотеке нет: " + text, nil
+	case res.Total > 1:
+		var titles []string
+		for _, it := range res.Items {
+			titles = append(titles, it.Title)
+		}
+		return fmt.Sprintf("нашлось %d, уточни: %s", res.Total, strings.Join(titles, " | ")), nil
+	}
+	if err := a.do(ctx, "POST", "/queue", map[string]string{"item": res.Items[0].ID}, nil); err != nil {
+		return "", err
+	}
+	return "в очереди: " + res.Items[0].Title, nil
+}
+
+// MasterLine says the rotation: the order of playlists, the one playing marked.
+func (a *API) MasterLine(ctx context.Context) (string, error) {
+	var m struct {
+		Playlists []string
+		Current   int
+		OneOff    []string `json:"one_off"`
+	}
+	if err := a.do(ctx, "GET", "/master", nil, &m); err != nil {
+		return "", err
+	}
+	if len(m.Playlists) == 0 {
+		return "мастер пуст", nil
+	}
+	parts := make([]string, len(m.Playlists))
+	for i, n := range m.Playlists {
+		parts[i] = n
+		if i == m.Current {
+			parts[i] = "[" + n + "]"
+		}
+	}
+	line := "мастер: " + strings.Join(parts, " → ")
+	if len(m.OneOff) > 0 {
+		line += " (один раз дальше: " + strings.Join(m.OneOff, ", ") + ")"
+	}
+	return line, nil
 }

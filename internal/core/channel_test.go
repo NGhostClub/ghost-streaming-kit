@@ -687,3 +687,79 @@ func TestStatusPlacesTheItemInItsPlaylist(t *testing.T) {
 		t.Fatalf("a queued item is %d/%d, want no place", s.PlaylistIndex, s.PlaylistLen)
 	}
 }
+
+func TestGotoPlaylistPlaysThatItemNextAheadOfTheQueueAndContinuesAfterIt(t *testing.T) {
+	h := start(t, item("a"), item("b"), item("c"), item("d"), item("e"))
+	h.started("a")
+	if err := h.ch.Enqueue(h.ctx, item("x")); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("next x", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "x" })
+
+	got, err := h.ch.GotoPlaylist(h.ctx, 4, false)
+	if err != nil || got.ID != "d" {
+		t.Fatalf("goto = %v, %v", got.ID, err)
+	}
+	h.eventually("next d", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "d" })
+	if h.eng.Skips() != 0 {
+		t.Fatal("goto without now cut the playing item")
+	}
+	h.eng.Emit(engine.Event{Kind: engine.ItemEnded, Item: item("a")})
+	h.started("d")
+	// the queued Item kept its place, then the Playlist goes on after d
+	h.eventually("next x", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "x" })
+	h.eng.Emit(engine.Event{Kind: engine.ItemEnded, Item: item("d")})
+	h.started("x")
+	h.eventually("next e", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "e" })
+}
+
+func TestGotoPlaylistNowSkipsThePlayingItem(t *testing.T) {
+	h := start(t, item("a"), item("b"), item("c"))
+	h.started("a")
+	h.eventually("next b", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "b" })
+	if _, err := h.ch.GotoPlaylist(h.ctx, 3, true); err != nil {
+		t.Fatal(err)
+	}
+	if h.eng.Skips() != 1 {
+		t.Fatalf("skips = %d, want 1", h.eng.Skips())
+	}
+	h.eventually("next c", func(s core.Status) bool { return s.Next != nil && s.Next.ID == "c" })
+}
+
+func TestGotoPlaylistRejectsNumbersOutsideThePlaylist(t *testing.T) {
+	h := start(t, item("a"), item("b"))
+	h.started("a")
+	for _, n := range []int{0, 3, -1} {
+		if _, err := h.ch.GotoPlaylist(h.ctx, n, false); !errors.Is(err, core.ErrNoSuchEntry) {
+			t.Fatalf("goto %d = %v, want ErrNoSuchEntry", n, err)
+		}
+	}
+}
+
+func TestQueueRemoveAndClear(t *testing.T) {
+	h := start(t, item("a"), item("b"))
+	h.started("a")
+	for _, id := range []string{"x", "y", "z"} {
+		if err := h.ch.Enqueue(h.ctx, item(id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// x is held by the engine as next; the queue lists y, z
+	h.eventually("queue y z", func(s core.Status) bool { return len(s.Queue) == 2 })
+	if err := h.ch.QueueRemove(h.ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	s := h.eventually("queue z", func(s core.Status) bool { return len(s.Queue) == 1 })
+	if s.Queue[0].ID != "z" {
+		t.Fatalf("queue = %v, want [z]", ids(s.Queue))
+	}
+	if err := h.ch.QueueRemove(h.ctx, 5); !errors.Is(err, core.ErrNoSuchEntry) {
+		t.Fatalf("remove 5 = %v, want ErrNoSuchEntry", err)
+	}
+	if err := h.ch.QueueClear(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("empty queue, playlist next", func(s core.Status) bool {
+		return len(s.Queue) == 0 && s.Next != nil && s.Next.ID == "b"
+	})
+}

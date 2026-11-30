@@ -40,7 +40,7 @@ func TestEveryCommandHasEnglishAndRussianAliases(t *testing.T) {
 
 // The command names the bot's code switches on must all be in the table, so none is unreachable.
 func TestEveryHandledCommandIsInTheAliasTable(t *testing.T) {
-	handled := []string{"skip", "stay", "next", "pl", "votes", "now", "voting", "help", "forceskip", "skipcredits"}
+	handled := []string{"skip", "stay", "next", "pl", "votes", "now", "voting", "help", "forceskip", "skipcredits", "queue", "goto", "master"}
 	have := map[string]bool{}
 	for _, cmd := range aliases {
 		have[cmd] = true

@@ -23,6 +23,9 @@ type Channel interface {
 	Status(ctx context.Context) (core.Status, error)
 	Skip(ctx context.Context) error
 	Enqueue(ctx context.Context, it engine.Item) error
+	QueueRemove(ctx context.Context, n int) error
+	QueueClear(ctx context.Context) error
+	GotoPlaylist(ctx context.Context, n int, now bool) (engine.Item, error)
 	SetPlaylist(ctx context.Context, items []engine.Item) error
 	Playlist(ctx context.Context) ([]engine.Item, error)
 	Subscribe(ctx context.Context) (<-chan core.Event, func(), error)
@@ -150,6 +153,9 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 	route("GET /outputs", CmdStatus, s.outputsStatus)
 	route("GET /queue", CmdStatus, s.queue)
 	route("POST /queue", CmdEnqueue, s.enqueue)
+	route("DELETE /queue/{n}", CmdEnqueue, s.queueRemove)
+	route("POST /queue/clear", CmdEnqueue, s.queueClear)
+	route("POST /playlist/goto", CmdPlaylist, s.gotoPlaylist)
 	route("GET /playlist", CmdPlaylist, s.getPlaylist)
 	route("PUT /playlist", CmdPlaylist, s.putPlaylist)
 	route("GET /library", CmdPlaylist, s.library)
@@ -243,7 +249,7 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, voting.ErrDisabled), errors.Is(err, core.ErrVotingOff):
 		writeError(w, http.StatusForbidden, err.Error())
-	case errors.Is(err, voting.ErrNoSuchCandidate):
+	case errors.Is(err, voting.ErrNoSuchCandidate), errors.Is(err, core.ErrNoSuchEntry):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, library.ErrNotFound), errors.Is(err, store.ErrNoPlaylist):
 		writeError(w, http.StatusNotFound, err.Error())
@@ -316,11 +322,26 @@ func (s *Server) queue(w http.ResponseWriter, r *http.Request, _ Principal) {
 func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, p Principal) {
 	var body struct {
 		Item string `json:"item"`
+		// PlaylistPos queues the n-th Item (1-based) of the playing Playlist instead of a Library reference.
+		PlaylistPos int `json:"playlist_pos"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
-	it, err := s.Resolve(r.Context(), body.Item)
+	var it engine.Item
+	var err error
+	if body.PlaylistPos > 0 {
+		var items []engine.Item
+		if items, err = s.Channel.Playlist(r.Context()); err == nil {
+			if body.PlaylistPos > len(items) {
+				err = core.ErrNoSuchEntry
+			} else {
+				it = items[body.PlaylistPos-1]
+			}
+		}
+	} else {
+		it, err = s.Resolve(r.Context(), body.Item)
+	}
 	if err != nil {
 		fail(w, err)
 		return
@@ -330,6 +351,47 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, p Principal) {
 		return
 	}
 	s.Logger.Info("enqueue", "by", p.Name, "item", it.ID)
+	writeJSON(w, http.StatusOK, toItem(it))
+}
+
+func (s *Server) queueRemove(w http.ResponseWriter, r *http.Request, p Principal) {
+	n, err := strconv.Atoi(r.PathValue("n"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "the queue number must be a number")
+		return
+	}
+	if err := s.Channel.QueueRemove(r.Context(), n); err != nil {
+		fail(w, err)
+		return
+	}
+	s.Logger.Info("queue remove", "by", p.Name, "n", n)
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+func (s *Server) queueClear(w http.ResponseWriter, r *http.Request, p Principal) {
+	if err := s.Channel.QueueClear(r.Context()); err != nil {
+		fail(w, err)
+		return
+	}
+	s.Logger.Info("queue clear", "by", p.Name)
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+// gotoPlaylist plays the n-th Item of the playing Playlist next (now: cutting the playing one).
+func (s *Server) gotoPlaylist(w http.ResponseWriter, r *http.Request, p Principal) {
+	var body struct {
+		N   int  `json:"n"`
+		Now bool `json:"now"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	it, err := s.Channel.GotoPlaylist(r.Context(), body.N, body.Now)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	s.Logger.Info("goto", "by", p.Name, "n", body.N, "now", body.Now, "item", it.ID)
 	writeJSON(w, http.StatusOK, toItem(it))
 }
 

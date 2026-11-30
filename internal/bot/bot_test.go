@@ -356,3 +356,82 @@ func TestNothingTheBotSaysLooksLikeACommand(t *testing.T) {
 		}
 	}
 }
+
+func streamerSays(t *testing.T, b *bot.Bot, now *time.Time, text string) string {
+	t.Helper()
+	*now = now.Add(time.Minute)
+	m := msg("9", text)
+	m.Streamer = true
+	return b.Handle(context.Background(), m)
+}
+
+func TestQueueGotoAndMasterAreForTheStreamerOnly(t *testing.T) {
+	b, s, _ := newBot(t)
+	for i, text := range []string{"!queue 5", "!очередь", "!goto 3", "!перейти 3", "!master", "!мастер"} {
+		m := msg(fmt.Sprint("mod", i), text) // a user of its own each time: no cooldown in the way
+		m.Moderator = true
+		if reply := b.Handle(context.Background(), m); !strings.Contains(reply, "команда стримера") {
+			t.Errorf("%q by a moderator: %q", text, reply)
+		}
+	}
+	if s.count() != 0 {
+		t.Fatalf("%d API calls from non-streamers, want none", s.count())
+	}
+}
+
+func TestQueueCommands(t *testing.T) {
+	b, s, now := newBot(t)
+	s.reply["/queue"] = [2]any{200, `{"next":{"title":"N"},"queue":[{"title":"A"},{"title":"B"}],"title":"Picked"}`}
+	if reply := streamerSays(t, b, now, "!очередь"); reply != "в очереди: 1) A  2) B" {
+		t.Errorf("show: %q", reply)
+	}
+	if reply := streamerSays(t, b, now, "!queue 7"); reply != "в очереди: Picked" || s.last().Method != "POST" || !jsonEqual(s.last().Body, `{"playlist_pos":7}`) {
+		t.Errorf("pick: %q %+v", reply, s.last())
+	}
+	if reply := streamerSays(t, b, now, "!queue убрать 2"); !strings.Contains(reply, "№2") || s.last().Method != "DELETE" || s.last().Path != "/queue/2" {
+		t.Errorf("remove: %q %+v", reply, s.last())
+	}
+	if reply := streamerSays(t, b, now, "!очередь очистить"); reply != "очередь пуста" || s.last().Path != "/queue/clear" {
+		t.Errorf("clear: %q %+v", reply, s.last())
+	}
+}
+
+func TestQueueByNameSearchesTheLibrary(t *testing.T) {
+	b, s, now := newBot(t)
+	s.reply["/library"] = [2]any{200, `{"items":[{"id":"abc","title":"Clue"}],"total":1}`}
+	if reply := streamerSays(t, b, now, "!queue Clue"); reply != "в очереди: Clue" || s.last().Path != "/queue" || !jsonEqual(s.last().Body, `{"item":"abc"}`) {
+		t.Errorf("one match: %q %+v", reply, s.last())
+	}
+	s.reply["/library"] = [2]any{200, `{"items":[{"id":"1","title":"Dune 1984"},{"id":"2","title":"Dune 2021"}],"total":2}`}
+	before := s.count()
+	if reply := streamerSays(t, b, now, "!очередь Dune"); !strings.Contains(reply, "нашлось 2") || !strings.Contains(reply, "Dune 2021") || s.count() != before+1 {
+		t.Errorf("several matches: %q", reply)
+	}
+	s.reply["/library"] = [2]any{200, `{"items":[],"total":0}`}
+	if reply := streamerSays(t, b, now, "!queue Nothing"); !strings.Contains(reply, "нет") {
+		t.Errorf("no match: %q", reply)
+	}
+}
+
+func TestGotoAndMaster(t *testing.T) {
+	b, s, now := newBot(t)
+	s.reply["/playlist/goto"] = [2]any{200, `{"title":"Ep 12"}`}
+	if reply := streamerSays(t, b, now, "!goto 12"); reply != "играет №12: Ep 12" || !jsonEqual(s.last().Body, `{"n":12,"now":true}`) {
+		t.Errorf("goto: %q %+v", reply, s.last())
+	}
+	streamerSays(t, b, now, "!перейти 12 дальше")
+	if !jsonEqual(s.last().Body, `{"n":12,"now":false}`) {
+		t.Errorf("goto next: %+v", s.last())
+	}
+	if reply := streamerSays(t, b, now, "!goto abc"); !strings.Contains(reply, "номер в плейлисте") {
+		t.Errorf("bad goto: %q", reply)
+	}
+	s.reply["/playlist/goto"] = [2]any{404, `{"error":"no such number"}`}
+	if reply := streamerSays(t, b, now, "!goto 99"); !strings.Contains(reply, "нет такого номера") {
+		t.Errorf("unknown number: %q", reply)
+	}
+	s.reply["/master"] = [2]any{200, `{"playlists":["tbbt","movies"],"current":1,"one_off":["anime"]}`}
+	if reply := streamerSays(t, b, now, "!мастер"); reply != "мастер: tbbt → [movies] (один раз дальше: anime)" {
+		t.Errorf("master: %q", reply)
+	}
+}

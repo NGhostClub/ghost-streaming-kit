@@ -27,6 +27,7 @@ var (
 	ErrNotInCredits = errors.New("the item is not in a credits segment")
 	ErrNotPlaying   = errors.New("nothing is playing")
 	ErrStopped      = errors.New("channel stopped")
+	ErrNoSuchEntry  = errors.New("no such number")
 )
 
 // Step is the playlist that plays next in a rotation.
@@ -125,6 +126,7 @@ type Channel struct {
 	queue    []engine.Item
 	pos      int // next Playlist index; len(Playlist) means the Playlist is exhausted
 	next     *pending
+	jumpNow  bool         // the next pick takes the Playlist Item at pos even if Items are queued
 	resuming *engine.Item // Item resumed at an offset; played from its start if that fails
 	subs     map[chan Event]struct{}
 	overlay  engine.Overlay // what was last sent to the engine
@@ -366,7 +368,9 @@ func (c *Channel) handNext(ctx context.Context) {
 // pickNext takes the queue head, else the next Playlist Item. An exhausted Playlist is replaced
 // by the next one of the rotation, or starts over.
 func (c *Channel) pickNext(ctx context.Context) (pending, bool) {
-	if len(c.queue) > 0 {
+	jump := c.jumpNow
+	c.jumpNow = false
+	if len(c.queue) > 0 && !jump {
 		var it engine.Item
 		it, c.queue = c.queue[0], c.queue[1:]
 		return pending{item: it}, true
@@ -469,6 +473,59 @@ func (c *Channel) enqueue(ctx context.Context, it engine.Item) {
 	c.refill(ctx)
 	c.publish(Event{Type: EvQueue})
 	c.save(ctx)
+}
+
+// QueueRemove drops the n-th queued Item, numbered as Status.Queue lists them (1-based).
+func (c *Channel) QueueRemove(ctx context.Context, n int) error {
+	return c.do(ctx, func(runCtx context.Context) error {
+		if n < 1 || n > len(c.queue) {
+			return ErrNoSuchEntry
+		}
+		c.queue = append(c.queue[:n-1], c.queue[n:]...)
+		c.publish(Event{Type: EvQueue})
+		c.save(runCtx)
+		return nil
+	})
+}
+
+// QueueClear empties the queue, the Item the engine already holds for it included.
+func (c *Channel) QueueClear(ctx context.Context) error {
+	return c.do(ctx, func(runCtx context.Context) error {
+		if c.next != nil && !c.next.fromPlaylist {
+			c.giveBackNext()
+		}
+		c.queue = nil
+		c.refill(runCtx)
+		c.publish(Event{Type: EvQueue})
+		c.save(runCtx)
+		return nil
+	})
+}
+
+// GotoPlaylist plays the n-th Item (1-based) of the Playlist next, ahead of anything queued, and
+// the Playlist goes on after it; with now the playing Item is cut short first. Queued Items keep
+// their places.
+func (c *Channel) GotoPlaylist(ctx context.Context, n int, now bool) (engine.Item, error) {
+	var it engine.Item
+	err := c.do(ctx, func(runCtx context.Context) error {
+		if n < 1 || n > len(c.cfg.Playlist) {
+			return ErrNoSuchEntry
+		}
+		if now && c.st.State != Playing && c.st.State != Slate {
+			return ErrNotPlaying
+		}
+		it = c.cfg.Playlist[n-1]
+		c.giveBackNext()
+		c.pos = n - 1
+		c.jumpNow = true
+		c.refill(runCtx)
+		if now && c.st.State == Playing {
+			c.cutShort = true
+			return c.eng.Skip(runCtx)
+		}
+		return nil
+	})
+	return it, err
 }
 
 // SetPlaylist replaces the Playlist; it plays from its start once the current Item ends.

@@ -97,6 +97,12 @@ var aliases = map[string]string{
 	"forceskip": "forceskip", "fskip": "forceskip", "форскип": "forceskip",
 	// skipcredits: jump past the credits
 	"skipcredits": "skipcredits", "credits": "skipcredits", "титры": "skipcredits", "скиптитры": "skipcredits",
+	// queue: the streamer's queue (add by name or playlist number, remove, clear)
+	"queue": "queue", "q": "queue", "очередь": "queue",
+	// goto: the streamer's jump to a playlist position
+	"goto": "goto", "jump": "goto", "перейти": "goto", "прыжок": "goto",
+	// master: the rotation of playlists
+	"master": "master", "rotation": "master", "мастер": "master", "ротация": "master",
 	// help
 	"help": "help", "commands": "help", "помощь": "help", "команды": "help",
 }
@@ -152,6 +158,11 @@ func (b *Bot) Handle(ctx context.Context, m Message) string {
 		reply, err = b.setVoting(ctx, args)
 	case "now":
 		reply, err = b.api.NowLine(ctx)
+	case "queue", "goto", "master":
+		if !m.Streamer {
+			return mention(m, "это команда стримера")
+		}
+		reply, err = b.streamerPlaylist(ctx, cmd, args)
 	case "help":
 		return helpText
 	case "forceskip", "skipcredits":
@@ -169,6 +180,61 @@ func (b *Bot) Handle(ctx context.Context, m Message) string {
 		return mention(m, explain(err))
 	}
 	return reply
+}
+
+// Words after !queue and !goto, in both languages.
+var (
+	clearWords  = map[string]bool{"clear": true, "очистить": true, "сброс": true}
+	removeWords = map[string]bool{"remove": true, "del": true, "убрать": true, "удалить": true}
+	nextWords   = map[string]bool{"next": true, "дальше": true, "следующим": true}
+)
+
+// streamerPlaylist runs the streamer's queue, jump and rotation commands.
+func (b *Bot) streamerPlaylist(ctx context.Context, cmd string, args []string) (string, error) {
+	switch cmd {
+	case "master":
+		return b.api.MasterLine(ctx)
+	case "goto":
+		n, ok := position(args)
+		if !ok || len(args) > 2 || len(args) == 2 && !nextWords[strings.ToLower(args[1])] {
+			return "номер в плейлисте: !goto 12 (сразу) или !goto 12 дальше", nil
+		}
+		title, err := b.api.Goto(ctx, n, len(args) == 1)
+		if err != nil {
+			return "", err
+		}
+		return "играет №" + strconv.Itoa(n) + ": " + title, nil
+	}
+	switch {
+	case len(args) == 0:
+		return b.api.QueueLine(ctx)
+	case clearWords[strings.ToLower(args[0])] && len(args) == 1:
+		return "очередь пуста", b.api.QueueClear(ctx)
+	case removeWords[strings.ToLower(args[0])] && len(args) == 2:
+		n, ok := position(args[1:])
+		if !ok {
+			return "номер в очереди: !queue убрать 2", nil
+		}
+		return "убрал из очереди №" + strconv.Itoa(n), b.api.QueueRemove(ctx, n)
+	}
+	// a number is a place in the playlist, anything else is searched in the Library
+	if n, ok := position(args); ok && len(args) == 1 {
+		title, err := b.api.QueuePick(ctx, n)
+		if err != nil {
+			return "", err
+		}
+		return "в очереди: " + title, nil
+	}
+	return b.api.QueueSearch(ctx, strings.Join(args, " "))
+}
+
+// position reads the first argument as a number from 1.
+func position(args []string) (int, bool) {
+	if len(args) == 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(args[0])
+	return n, err == nil && n >= 1
 }
 
 // setVoting switches the skip and next votes: "on"/"off" (вкл/выкл) for both, or for one of "skip"
@@ -241,6 +307,9 @@ func explain(err error) string {
 		}
 		return "это действие недоступно"
 	case 404:
+		if strings.Contains(he.Message, "no such number") {
+			return "нет такого номера"
+		}
 		return "нет такого варианта"
 	case 409:
 		return "сейчас так нельзя: " + shortReason(he.Message)
