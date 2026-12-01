@@ -31,6 +31,9 @@ type Playlists struct {
 	Channel *core.Channel
 	Log     *slog.Logger
 
+	// AudioLanguage picks the first audio track in this language; empty means the first track.
+	AudioLanguage string
+
 	mu sync.Mutex // the rotation is read and changed by the Channel and by API requests
 }
 
@@ -75,7 +78,7 @@ func (p *Playlists) items(ctx context.Context, ids []string) []engine.Item {
 			p.Log.Warn("playlist item is gone from the Library", "item", id, "err", err)
 			continue
 		}
-		items = append(items, ItemFromLibrary(p.Archive, it))
+		items = append(items, ItemFromLibrary(p.Archive, p.AudioLanguage, it))
 	}
 	return items
 }

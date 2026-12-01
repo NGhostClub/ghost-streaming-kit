@@ -51,6 +51,10 @@ type Config struct {
 	Library string `yaml:"library"` // Library database written by ingest
 	State   string `yaml:"state"`   // this Channel's state database
 	WorkDir string `yaml:"workdir"` // FIFOs and the overlay file
+
+	// AudioLanguage is the language (as tagged, e.g. "rus") of the audio track to play; the first
+	// track when empty or when an Item has none in that language.
+	AudioLanguage string `yaml:"audio_language"`
 	// Slate is an image (absolute path) shown when there is nothing to play; empty means black.
 	Slate string `yaml:"slate"`
 	// Output is the shorthand for a single Output named "main"; use Outputs for several.

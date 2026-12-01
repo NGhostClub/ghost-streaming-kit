@@ -18,7 +18,7 @@ import (
 
 func TestItemFromLibrary(t *testing.T) {
 	gain := -3.5
-	it := ItemFromLibrary("/mnt/archive", library.Item{
+	it := ItemFromLibrary("/mnt/archive", "", library.Item{
 		ID: "abc", Path: "films/a.mkv", Title: "A", Duration: 1300.5, GainDB: &gain,
 		Subtitles: []library.Subtitle{
 			{Index: 0, Codec: "hdmv_pgs_subtitle", Forced: true}, // image subtitles cannot be burnt by the text filter
@@ -33,12 +33,12 @@ func TestItemFromLibrary(t *testing.T) {
 		t.Fatalf("burn = %v index %d, want the forced text subtitle 2", it.BurnSubtitle, it.SubtitleIndex)
 	}
 	end := 130.5
-	withCredits := ItemFromLibrary("/a", library.Item{Path: "x.mkv", Duration: 200, Credits: []library.Segment{{Start: 100, End: &end}, {Start: 190}}})
+	withCredits := ItemFromLibrary("/a", "", library.Item{Path: "x.mkv", Duration: 200, Credits: []library.Segment{{Start: 100, End: &end}, {Start: 190}}})
 	if len(withCredits.Credits) != 2 || withCredits.Credits[0].End != 130500*time.Millisecond || withCredits.Credits[0].OpenEnd ||
 		!withCredits.Credits[1].OpenEnd || withCredits.Credits[1].End != 200*time.Second {
 		t.Fatalf("credits = %+v", withCredits.Credits)
 	}
-	if plain := ItemFromLibrary("/a", library.Item{Path: "x.mkv"}); plain.BurnSubtitle || plain.GainDB != 0 {
+	if plain := ItemFromLibrary("/a", "", library.Item{Path: "x.mkv"}); plain.BurnSubtitle || plain.GainDB != 0 {
 		t.Fatalf("plain = %+v", plain)
 	}
 }
@@ -75,7 +75,7 @@ func TestCheckpointsRoundTripAndDropItemsGoneFromTheLibrary(t *testing.T) {
 	cps := &checkpoints{store: st, log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		resolve: func(ctx context.Context, id string) (engine.Item, error) {
 			it, err := lib.Get(ctx, id)
-			return ItemFromLibrary("/arc", it), err
+			return ItemFromLibrary("/arc", "", it), err
 		}}
 
 	if _, ok, err := cps.Load(ctx); ok || err != nil {
@@ -144,9 +144,22 @@ func TestItemTitleGetsTheEpisodeCodeFromTheFileName(t *testing.T) {
 		{"Movies/Clue (1985)/Clue (1985).avi", "Clue", "Clue"},
 		{"Shows/Dir S01E01/movie.mkv", "Name", "Name"},
 	} {
-		got := ItemFromLibrary("/arc", library.Item{Path: c.path, Title: c.title}).Title
+		got := ItemFromLibrary("/arc", "", library.Item{Path: c.path, Title: c.title}).Title
 		if got != c.want {
 			t.Errorf("%s: title %q, want %q", c.path, got, c.want)
 		}
+	}
+}
+
+func TestItemFromLibraryPicksAudioByLanguage(t *testing.T) {
+	it := library.Item{Path: "x.mkv", Audio: []library.AudioTrack{{Index: 0, Language: "eng"}, {Index: 1, Language: "rus"}}}
+	if got := ItemFromLibrary("/a", "rus", it).AudioTrack; got != 1 {
+		t.Errorf("rus: track %d, want 1", got)
+	}
+	if got := ItemFromLibrary("/a", "fra", it).AudioTrack; got != 0 {
+		t.Errorf("no such language: track %d, want 0", got)
+	}
+	if got := ItemFromLibrary("/a", "", it).AudioTrack; got != 0 {
+		t.Errorf("no preference: track %d, want 0", got)
 	}
 }

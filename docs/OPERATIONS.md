@@ -11,6 +11,7 @@
 | Библиотека (каталог архива) | `~/cinema/library.db` |
 | Состояние канала (плейлисты, очередь, позиция, настройки голосований) | `~/cinema/main/state.db` |
 | Заставка (картинка, когда играть нечего) | `~/cinema/assets/slate.png`, путь в `slate:` файла `channel.yaml` (абсолютный; пусто = черный кадр; нужен перезапуск runner) |
+| Язык звуковой дорожки | `audio_language: rus` в `channel.yaml` (по тегу языка в файле; нет такой дорожки или пусто = первая; нужен перезапуск runner) |
 | Архив видео (только читается) | `/mnt/archive` (`Movies/`, `Shows/`) |
 | Адрес стрима с ключом | `~/.cinema-stream.env` (права 600): `export GG_RTMP_URL=rtmp://...` |
 | Токен чата GoodGame | `~/.cinema-bot.env` (права 600): `export GG_CHAT_TOKEN=...` |

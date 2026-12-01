@@ -36,7 +36,7 @@ var textSubtitles = map[string]bool{"subrip": true, "ass": true, "ssa": true, "m
 
 // ItemFromLibrary turns a Library row into what the engine plays: the first audio track, the
 // loudness gain, and the first embedded forced subtitle burnt in (text subtitles only).
-func ItemFromLibrary(archive string, it library.Item) engine.Item {
+func ItemFromLibrary(archive, audioLang string, it library.Item) engine.Item {
 	out := engine.Item{
 		ID:       it.ID,
 		Path:     filepath.Join(archive, filepath.FromSlash(it.Path)),
@@ -45,6 +45,12 @@ func ItemFromLibrary(archive string, it library.Item) engine.Item {
 	}
 	if it.GainDB != nil {
 		out.GainDB = *it.GainDB
+	}
+	for _, a := range it.Audio {
+		if audioLang != "" && a.Language == audioLang {
+			out.AudioTrack = a.Index
+			break
+		}
 	}
 	for _, c := range it.Credits {
 		seg := engine.Segment{Start: seconds(c.Start), OpenEnd: c.End == nil}
@@ -131,7 +137,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	}
 	defer st.Close()
 
-	plays := &Playlists{Store: st, Library: lib, Archive: cfg.Archive, Log: log}
+	plays := &Playlists{Store: st, Library: lib, Archive: cfg.Archive, AudioLanguage: cfg.AudioLanguage, Log: log}
 	playlist, err := plays.Seed(ctx, cfg.Playlist)
 	if err != nil {
 		return err
@@ -141,12 +147,12 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		if err != nil {
 			return engine.Item{}, err
 		}
-		return ItemFromLibrary(cfg.Archive, it), nil
+		return ItemFromLibrary(cfg.Archive, cfg.AudioLanguage, it), nil
 	}
 	// the API accepts a Library path or an id
 	resolveRef := func(ctx context.Context, ref string) (engine.Item, error) {
 		if it, err := lib.ByPath(ctx, ref); err == nil {
-			return ItemFromLibrary(cfg.Archive, it), nil
+			return ItemFromLibrary(cfg.Archive, cfg.AudioLanguage, it), nil
 		}
 		return resolve(ctx, ref)
 	}
