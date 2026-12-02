@@ -218,7 +218,7 @@ func clock(sec float64) string {
 // Event is one thing that happened on the Channel, as the bot needs it.
 type Event struct {
 	Type string
-	Item *struct{ Title string }
+	Item *struct{ ID, Title string }
 	Vote *struct {
 		Kind, Action string
 		For, Against int
@@ -319,6 +319,32 @@ func (a *API) QueueSearch(ctx context.Context, text string) (string, error) {
 		return "", err
 	}
 	return "в очереди: " + res.Items[0].Title, nil
+}
+
+// CurrentPlaylist is the name of the playlist the rotation is on, "" when it cannot be told.
+func (a *API) CurrentPlaylist(ctx context.Context) string {
+	var m struct {
+		Playlists []string
+		Current   int
+	}
+	if err := a.do(ctx, "GET", "/master", nil, &m); err != nil || m.Current < 0 || m.Current >= len(m.Playlists) {
+		return ""
+	}
+	return m.Playlists[m.Current]
+}
+
+// PlaylistHas says whether the named playlist holds the Item; it says yes when that cannot be told.
+func (a *API) PlaylistHas(ctx context.Context, name, id string) bool {
+	var pl struct{ Items []struct{ ID string } }
+	if err := a.do(ctx, "GET", "/playlists/"+url.PathEscape(name), nil, &pl); err != nil {
+		return true
+	}
+	for _, it := range pl.Items {
+		if it.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // MasterLine says the rotation: the order of playlists, the one playing marked.

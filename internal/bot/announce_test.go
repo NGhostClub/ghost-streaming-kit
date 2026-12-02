@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,7 +17,7 @@ func TestLineFor(t *testing.T) {
 	b := New(Config{}, &API{Base: srv.URL, Token: "t"}, nil)
 	ctx := context.Background()
 
-	title := &struct{ Title string }{"Alien"}
+	title := &struct{ ID, Title string }{"", "Alien"}
 	vote := func(kind, action string, mod func(*Event)) Event {
 		ev := Event{Type: "vote", Vote: &struct {
 			Kind, Action string
@@ -49,5 +50,51 @@ func TestLineFor(t *testing.T) {
 		if got := b.lineFor(ctx, tc.ev); !strings.Contains(got, tc.want) || (tc.want == "" && got != "") {
 			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}
+	}
+}
+
+func TestStartedAnnouncesMoviesAndPlaylistChangesOnly(t *testing.T) {
+	current := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/master":
+			fmt.Fprintf(w, `{"playlists":["tbbt","south-park"],"current":%d}`, current)
+		case "/playlists/tbbt":
+			w.Write([]byte(`{"items":[{"id":"t1"},{"id":"t2"}]}`))
+		case "/playlists/south-park":
+			w.Write([]byte(`{"items":[{"id":"s1"},{"id":"s2"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	b := New(Config{}, &API{Base: srv.URL, Token: "t"}, nil)
+	ctx := context.Background()
+	started := func(id, title string) string {
+		return b.lineFor(ctx, Event{Type: "started", Item: &struct{ ID, Title string }{id, title}})
+	}
+
+	b.playlist = b.api.CurrentPlaylist(ctx)
+	if got := started("t1", "The Big Bang Theory (2007) S09E02"); got != "" {
+		t.Errorf("next episode of the same playlist: %q, want nothing", got)
+	}
+	if got := started("", "Alien (1979)"); got != "Сейчас играет: Alien (1979)" {
+		t.Errorf("movie: %q", got)
+	}
+	// the rotation moves on when the last Item of a playlist is taken, before that Item starts
+	current = 1
+	if got := started("t2", "The Big Bang Theory (2007) S12E24"); got != "" {
+		t.Errorf("last episode of the old playlist: %q, want nothing", got)
+	}
+	if got := started("s1", "South Park (1997) S01E01"); got != "Плейлист south-park. Сейчас играет: South Park (1997) S01E01" {
+		t.Errorf("first episode of a new playlist: %q", got)
+	}
+	if got := started("s2", "South Park (1997) S01E02"); got != "" {
+		t.Errorf("second episode: %q, want nothing", got)
+	}
+
+	lost := New(Config{}, &API{Base: "http://127.0.0.1:1", Token: "t"}, nil)
+	if got := lost.lineFor(ctx, Event{Type: "started", Item: &struct{ ID, Title string }{"", "X S01E01"}}); got != "Сейчас играет: X S01E01" {
+		t.Errorf("playlist unknown: %q, want the plain line", got)
 	}
 }

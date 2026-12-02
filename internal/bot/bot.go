@@ -48,6 +48,8 @@ type Bot struct {
 
 	mu   sync.Mutex
 	last map[string]time.Time
+
+	playlist string // the playlist of the last announced Item; only the announce loop touches it
 }
 
 func New(cfg Config, api *API, chat Chat) *Bot {
