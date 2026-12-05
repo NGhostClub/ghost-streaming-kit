@@ -319,6 +319,14 @@ func (e *Engine) writeOverlay(o engine.Overlay) error {
 	return nil
 }
 
+// EncoderPID is the process id of the running encoder, 0 when there is none.
+func (e *Engine) EncoderPID() int {
+	if e.enc == nil || e.enc.Process == nil {
+		return 0
+	}
+	return e.enc.Process.Pid
+}
+
 func (e *Engine) Status() engine.Status {
 	seg := e.playing.Load()
 	if seg == nil || seg.dec == nil {

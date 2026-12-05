@@ -43,11 +43,12 @@ func watchStall(ctx context.Context, position func() (pos time.Duration, playing
 
 // stallAction logs a goroutine dump (the evidence), then stops the run with an error so the
 // supervisor restarts the process. If the run does not wind down in time, the process exits.
-func stallAction(log *slog.Logger, cancel context.CancelCauseFunc, exit func(int)) func() {
+// report says what the OS and the GPU know about the encoder; it must return in bounded time.
+func stallAction(log *slog.Logger, cancel context.CancelCauseFunc, exit func(int), report func() string) func() {
 	return func() {
 		var dump bytes.Buffer
 		_ = pprof.Lookup("goroutine").WriteTo(&dump, 2)
-		log.Error("playback stalled, restarting", "stalled_for", stallLimit.String(), "goroutines", dump.String())
+		log.Error("playback stalled, restarting", "stalled_for", stallLimit.String(), "encoder", report(), "goroutines", dump.String())
 		cancel(errStalled)
 		time.AfterFunc(20*time.Second, func() { exit(1) })
 	}

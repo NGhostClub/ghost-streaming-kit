@@ -186,7 +186,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	go watchStall(runCtx, func() (time.Duration, bool) {
 		st := eng.Status()
 		return st.Position, st.Current != nil
-	}, stallCheckEvery, stallLimit, stallAction(log, cancel, os.Exit))
+	}, stallCheckEvery, stallLimit, stallAction(log, cancel, os.Exit, func() string { return encoderReport("/proc", eng.EncoderPID()) }))
 
 	votingCfg, err := votingConfig(ctx, cfg, st, plays, log)
 	if err != nil {

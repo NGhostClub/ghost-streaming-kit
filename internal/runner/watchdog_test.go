@@ -1,7 +1,11 @@
 package runner
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,5 +36,18 @@ func TestWatchStallQuietWhilePositionMoves(t *testing.T) {
 func TestWatchStallQuietWithoutACurrentItem(t *testing.T) {
 	if runWatch(t, func() (time.Duration, bool) { return 0, false }) != 0 {
 		t.Fatal("idle channel (slate) fired")
+	}
+}
+
+func TestStallActionLogsTheEncoderReportAndStopsTheRun(t *testing.T) {
+	var logs bytes.Buffer
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	stallAction(slog.New(slog.NewTextHandler(&logs, nil)), cancel, func(int) {}, func() string { return "REPORT-MARK" })()
+	if !strings.Contains(logs.String(), "REPORT-MARK") {
+		t.Errorf("the encoder report is not in the log: %s", logs.String())
+	}
+	if !errors.Is(context.Cause(ctx), errStalled) {
+		t.Errorf("run not stopped with errStalled: %v", context.Cause(ctx))
 	}
 }
